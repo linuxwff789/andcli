@@ -1,0 +1,116 @@
+package com.andcli;
+
+import android.content.ContentProvider;
+import android.content.ContentValues;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Bundle;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * Shell/ADB command entry inside the APK.
+ *
+ * Usage:
+ *   content call --uri content://com.andcli/exec --method exec --arg '{"cmd":"observe","display":6}'
+ *   content call --uri content://com.andcli/exec --method text --arg '充电桩'
+ *   content call --uri content://com.andcli/exec --method observe --arg '{"display":6}'
+ */
+public class CommandProvider extends ContentProvider {
+    static final int DAEMON_PORT = 17891;
+
+    @Override public boolean onCreate() { return true; }
+    @Override public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) { return null; }
+    @Override public String getType(Uri uri) { return "application/json"; }
+    @Override public Uri insert(Uri uri, ContentValues values) { return null; }
+    @Override public int delete(Uri uri, String selection, String[] selectionArgs) { return 0; }
+    @Override public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) { return 0; }
+
+    @Override
+    public Bundle call(String method, String arg, Bundle extras) {
+        Bundle out = new Bundle();
+        String raw = arg;
+        if (raw == null || raw.isEmpty()) {
+            if (extras != null) raw = extras.getString("json");
+            if (raw == null && extras != null) raw = extras.getString("arg");
+        }
+        String req;
+        if ("exec".equals(method) || "run".equals(method) || "cmd".equals(method) || method == null) {
+            req = raw;
+        } else {
+            req = buildRequest(method, raw);
+        }
+        if (req == null || req.trim().isEmpty()) {
+            out.putBoolean("ok", false);
+            out.putString("result", "{\"ok\":false,\"error\":\"missing command json\"}");
+            return out;
+        }
+        String resp = forward(req.trim());
+        boolean ok = resp != null && resp.contains("\"ok\":true");
+        out.putBoolean("ok", ok);
+        out.putString("result", resp == null ? "{\"ok\":false,\"error\":\"daemon_not_reachable\",\"hint\":\"run andcli start or start com.andcli.UiDaemon\"}" : resp);
+        return out;
+    }
+
+    static String buildRequest(String method, String arg) {
+        String a = arg == null ? "" : arg.trim();
+        StringBuilder sb = new StringBuilder("{\"cmd\":\"").append(esc(method)).append("\"");
+        if (a.startsWith("{")) {
+            String rest = a.substring(1).trim();
+            if (rest.startsWith("}")) return sb.append("}").toString();
+            return sb.append(",").append(rest).toString();
+        }
+        if (!a.isEmpty()) {
+            if ("text".equals(method)) sb.append(",\"text\":\"").append(esc(a)).append("\"");
+            else if ("launch".equals(method)) sb.append(",\"package\":\"").append(esc(a)).append("\"");
+            else if ("key".equals(method)) {
+                if (a.matches("\\d+")) sb.append(",\"code\":").append(a);
+                else sb.append(",\"name\":\"").append(esc(a)).append("\"");
+            } else sb.append(",\"arg\":\"").append(esc(a)).append("\"");
+        }
+        return sb.append("}").toString();
+    }
+
+    static String forward(String requestJson) {
+        Socket s = new Socket();
+        try {
+            s.connect(new java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), DAEMON_PORT), 3000);
+            s.setSoTimeout(35000);
+            s.setTcpNoDelay(true);
+            OutputStream os = s.getOutputStream();
+            os.write((requestJson + "\n").getBytes(StandardCharsets.UTF_8));
+            os.flush();
+            BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+            return r.readLine();
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            try { s.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    static String esc(String s) {
+        if (s == null) return "";
+        StringBuilder b = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"': b.append("\\\""); break;
+                case '\\': b.append("\\\\"); break;
+                case '\n': b.append("\\n"); break;
+                case '\r': b.append("\\r"); break;
+                case '\t': b.append("\\t"); break;
+                default:
+                    if (c < 0x20) b.append(String.format("\\u%04x", (int) c));
+                    else b.append(c);
+            }
+        }
+        return b.toString();
+    }
+}

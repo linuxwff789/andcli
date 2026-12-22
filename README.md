@@ -117,6 +117,35 @@ andcli ocr --display 6
 
 `andcli ocr` sends a screenshot to the daemon, which forwards the JPEG to `127.0.0.1:17892`; if the OCR service is not running the daemon starts `com.andcli/.MainActivity` automatically. `--text-only` still works; tesseract is kept as a fallback if ML Kit is unavailable.
 
+## In-APK command entry (no Termux CLI required)
+
+Once the APK is installed and the daemon is running (`andcli start` or `app_process` as uid 2000), commands can be sent directly from shell/ADB:
+
+### 1. ContentProvider (`content call`)
+
+```sh
+content call --uri content://com.andcli/exec --method exec \
+  --arg '{"cmd":"observe","display":6}'
+
+# shorthand: method = command, arg = JSON params or plain string for text/key/launch
+content call --uri content://com.andcli/exec --method text --arg '充电桩'
+content call --uri content://com.andcli/exec --method observe --arg '{"display":6}'
+```
+
+Result is returned in the Bundle field `result` (JSON string) plus boolean `ok`.
+
+### 2. Native CLI class inside the APK (`app_process`)
+
+```sh
+APK=$(pm path com.andcli | cut -d: -f2)
+CLASSPATH=$APK app_process /system/bin com.andcli.CliMain observe --display 6
+CLASSPATH=$APK app_process /system/bin com.andcli.CliMain tap @e12 --display 6 --verify
+CLASSPATH=$APK app_process /system/bin com.andcli.CliMain ocr --display 6 --text-only
+```
+
+Supports: `observe find tap swipe key text launch wait screenshot ocr vdisplay overlay keepawake info stats sh exec '<json>' ping`.
+It talks to the same daemon on `127.0.0.1:17891`; exit code is 1 when `ok=false`.
+
 ## OCR fallback (tesseract)
 
 ```sh
