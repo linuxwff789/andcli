@@ -138,6 +138,8 @@ def main():
   sh <cmdline>
   vdisplay create [--width W] [--height H] [--dpi D]
   vdisplay destroy [id] | vdisplay list
+  overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
+  overlay hide | overlay status
   bench
 
 All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main screen.""")
@@ -175,6 +177,34 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
             out(call({"cmd": "vdisplay_list"}), pretty)
         else:
             out({"ok": False, "error": "unknown vdisplay subcommand: " + sub})
+        return
+
+    if cmd == "overlay":
+        if not pos:
+            out({"ok": False, "error": "usage: andcli overlay show|hide|status"})
+        sub = pos[0]
+        if sub == "show":
+            req = {"cmd": "overlay_show"}
+            if "display" in opts:
+                req["display"] = int(opts["display"])
+            else:
+                try:
+                    vdl = call({"cmd": "vdisplay_list"})
+                    ds = vdl.get("displays", [])
+                    if not ds:
+                        out({"ok": False, "error": "no virtual display; run andcli vdisplay create first"})
+                    req["display"] = ds[-1]["display"]
+                except Exception as e:
+                    out({"ok": False, "error": str(e)})
+            for k in ("x", "y", "width", "height"):
+                if k in opts: req[k] = int(opts[k])
+            out(call(req, timeout=15), pretty)
+        elif sub == "hide":
+            out(call({"cmd": "overlay_hide"}, timeout=10), pretty)
+        elif sub == "status":
+            out(call({"cmd": "overlay_status"}), pretty)
+        else:
+            out({"ok": False, "error": "unknown overlay subcommand: " + sub})
         return
 
     if cmd == "observe":

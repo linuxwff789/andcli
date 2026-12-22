@@ -40,6 +40,9 @@ andcli sh <cmdline>
 andcli vdisplay create [--width W] [--height H] [--dpi D]
 andcli vdisplay destroy <id>
 andcli vdisplay list
+andcli overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
+andcli overlay hide
+andcli overlay status
 andcli bench
 ```
 
@@ -62,6 +65,22 @@ andcli vdisplay destroy 6
 - Frames are read from an `ImageReader` (throttled bitmap cache), so `screenshot --display N` works without touching the main screen.
 - App is launched with `am start --display N`; tree reads and input injection target that display only.
 - Main screen stays usable while the app runs on the virtual display.
+
+## Floating preview overlay
+
+```sh
+andcli vdisplay create
+andcli launch com.autonavi.minimap --display 6
+andcli overlay show --display 6 --x 40 --y 200 --width 270
+andcli overlay status
+andcli overlay hide
+```
+
+- Adds a draggable `TYPE_APPLICATION_OVERLAY` window on the main screen showing the live virtual display (updated every 250 ms).
+- Default size is 270 px wide, aspect ratio follows the virtual display; `--x/--y` set the top-left corner.
+- Top-right `×` closes the overlay; dragging moves it.
+- `overlay show` without `--display` uses the most recently created virtual display.
+- `overlay hide` removes the window; `overlay status` reports `shown`, `display`, `has_frame`, `ticks`, position and size.
 
 All commands print a single JSON object; exit code 1 when `ok=false`.
 

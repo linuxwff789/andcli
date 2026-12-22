@@ -6,13 +6,25 @@ import android.content.AttributionSource;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.Image;
 import android.media.ImageReader;
 import android.view.Surface;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.TextView;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.HandlerThread;
@@ -76,6 +88,17 @@ public class UiDaemon {
     static DisplayManager displayManager;
     static HandlerThread frameThread;
     static android.os.Handler frameHandler;
+    static HandlerThread overlayThread;
+    static Handler overlayHandler;
+    static WindowManager overlayWm;
+    static View overlayView;
+    static ImageView overlayImage;
+    static WindowManager.LayoutParams overlayLp;
+    static Runnable overlayTick;
+    static int overlayDisplay = -1;
+    static volatile boolean overlayShown = false;
+    static volatile int overlayTicks = 0;
+    static volatile boolean overlayHasFrame = false;
 
     static class Elem {
         String ref, role, label, desc, rid, cls, hint;
@@ -711,9 +734,11 @@ public class UiDaemon {
                     if (img != null && now - v.lastConvertAt >= 150) {
                         v.lastConvertAt = now;
                         Bitmap bmp = imageToBitmap(img);
-                        Bitmap old = v.latest;
-                        v.latest = bmp;
-                        if (old != null && !old.isRecycled()) old.recycle();
+                        synchronized (v) {
+                            Bitmap old = v.latest;
+                            v.latest = bmp;
+                            if (old != null && !old.isRecycled()) old.recycle();
+                        }
                     }
                 } catch (Throwable ignored) {
                 } finally {
@@ -780,6 +805,221 @@ public class UiDaemon {
         return "{\"ok\":true,\"cmd\":\"launch\",\"package\":" + q(pkg) + ",\"display\":" + displayId + ",\"component\":" + q(comp) + ",\"output\":" + q(trim(out, 300)) + "}";
     }
 
+
+
+    static class OverlayView extends View {
+        Bitmap frame;
+        final Paint imgPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint closeBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint closeLinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final RectF closeRect = new RectF();
+        final WindowManager wm;
+        final WindowManager.LayoutParams lp;
+        final Runnable onClose;
+        float downRawX, downRawY;
+        int startX, startY;
+        boolean moved;
+
+        OverlayView(Context c, WindowManager wm, WindowManager.LayoutParams lp, Runnable onClose) {
+            super(c);
+            this.wm = wm; this.lp = lp; this.onClose = onClose;
+            bgPaint.setColor(0xCC101010);
+            borderPaint.setStyle(Paint.Style.STROKE);
+            borderPaint.setStrokeWidth(2f);
+            borderPaint.setColor(0x99FFFFFF);
+            closeBgPaint.setColor(0xAA000000);
+            closeLinePaint.setStyle(Paint.Style.STROKE);
+            closeLinePaint.setStrokeWidth(4f);
+            closeLinePaint.setColor(Color.WHITE);
+        }
+
+        void setFrame(Bitmap b) {
+            frame = b;
+            invalidate();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            int w = getWidth(), h = getHeight();
+            float r = Math.min(16f, Math.min(w, h) / 6f);
+            canvas.drawRoundRect(0, 0, w, h, r, r, bgPaint);
+            Bitmap b = frame;
+            if (b != null && !b.isRecycled() && b.getWidth() > 0 && b.getHeight() > 0) {
+                float scale = Math.min((float) w / b.getWidth(), (float) h / b.getHeight());
+                float dw = b.getWidth() * scale, dh = b.getHeight() * scale;
+                float left = (w - dw) / 2f, top = (h - dh) / 2f;
+                android.graphics.Rect src = new android.graphics.Rect(0, 0, b.getWidth(), b.getHeight());
+                android.graphics.RectF dst = new android.graphics.RectF(left, top, left + dw, top + dh);
+                canvas.drawBitmap(b, src, dst, imgPaint);
+            }
+            canvas.drawRoundRect(0, 0, w, h, r, r, borderPaint);
+            float cs = Math.min(56f, Math.min(w, h) / 4f);
+            closeRect.set(w - cs, 0, w, cs);
+            canvas.drawRect(closeRect, closeBgPaint);
+            float pad = cs * 0.3f;
+            canvas.drawLine(closeRect.left + pad, closeRect.top + pad, closeRect.right - pad, closeRect.bottom - pad, closeLinePaint);
+            canvas.drawLine(closeRect.right - pad, closeRect.top + pad, closeRect.left + pad, closeRect.bottom - pad, closeLinePaint);
+        }
+
+        @Override public boolean onTouchEvent(android.view.MotionEvent ev) {
+            switch (ev.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN:
+                    downRawX = ev.getRawX(); downRawY = ev.getRawY();
+                    startX = lp.x; startY = lp.y; moved = false;
+                    return true;
+                case android.view.MotionEvent.ACTION_MOVE:
+                    float dx = ev.getRawX() - downRawX, dy = ev.getRawY() - downRawY;
+                    if (Math.abs(dx) > 8 || Math.abs(dy) > 8) moved = true;
+                    if (moved) {
+                        lp.x = startX + (int) dx; lp.y = startY + (int) dy;
+                        try { wm.updateViewLayout(this, lp); } catch (Throwable ignored) {}
+                    }
+                    return true;
+                case android.view.MotionEvent.ACTION_UP:
+                    if (!moved && closeRect.contains(ev.getX(), ev.getY()) && onClose != null) onClose.run();
+                    return true;
+            }
+            return false;
+        }
+    }
+
+    // ---------- floating preview overlay ----------
+    static void ensureOverlayThread() {
+        if (overlayThread == null) {
+            overlayThread = new HandlerThread("andcli-overlay");
+            overlayThread.start();
+            overlayHandler = new Handler(overlayThread.getLooper());
+        }
+    }
+
+    static WindowManager overlayWm() {
+        if (overlayWm != null) return overlayWm;
+        try {
+            if (shellContext == null) shellContext = makeShellContext(Looper.getMainLooper());
+            Object o = shellContext.getSystemService(Context.WINDOW_SERVICE);
+            if (o instanceof WindowManager) overlayWm = (WindowManager) o;
+        } catch (Throwable ignored) {}
+        return overlayWm;
+    }
+
+    static void runOverlay(Runnable r) {
+        ensureOverlayThread();
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        final Throwable[] err = new Throwable[1];
+        overlayHandler.post(new Runnable() {
+            @Override public void run() {
+                try { r.run(); } catch (Throwable t) { err[0] = t; }
+                finally { latch.countDown(); }
+            }
+        });
+        try { latch.await(5, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+        if (err[0] != null) throw new RuntimeException(err[0]);
+    }
+
+    static void removeOverlayInternal() {
+        if (overlayTick != null && overlayHandler != null) {
+            overlayHandler.removeCallbacks(overlayTick);
+            overlayTick = null;
+        }
+        if (overlayView != null && overlayWm != null) {
+            try { overlayWm.removeView(overlayView); } catch (Throwable ignored) {}
+        }
+        overlayView = null;
+        overlayImage = null;
+        overlayLp = null;
+        overlayShown = false;
+        overlayDisplay = -1;
+        overlayTicks = 0;
+        overlayHasFrame = false;
+    }
+
+    static String showOverlay(int displayId, int x, int y, int width, int height) {
+        VDisplay v = vdisplays.get(displayId);
+        if (v == null) return err("not_found", "no such virtual display: " + displayId);
+        if (width <= 0) width = 270;
+        if (height <= 0) height = Math.max(1, width * v.height / v.width);
+        final int fw = width, fh = height, fx = x, fy = y;
+        final WindowManager wm = overlayWm();
+        if (wm == null) return err("no_window_manager", "cannot get WindowManager");
+        try {
+            runOverlay(new Runnable() {
+                @Override public void run() {
+                    removeOverlayInternal();
+                    WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                        fw, fh, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                        PixelFormat.TRANSLUCENT);
+                    lp.gravity = Gravity.TOP | Gravity.START;
+                    lp.x = fx; lp.y = fy;
+                    lp.packageName = "com.android.shell";
+                    lp.setTitle("andcli-preview");
+                    OverlayView root = new OverlayView(shellContext, wm, lp, new Runnable() {
+                        @Override public void run() { hideOverlayQuiet(); }
+                    });
+                    wm.addView(root, lp);
+                    overlayView = root;
+                    overlayLp = lp;
+                    overlayDisplay = displayId;
+                    overlayShown = true;
+
+                    final VDisplay vd = vdisplays.get(displayId);
+                    final int tw = fw, th = fh;
+                    overlayTick = new Runnable() {
+                        @Override public void run() {
+                            if (!overlayShown || !(overlayView instanceof OverlayView) || vd == null) return;
+                            try {
+                                Bitmap src = null;
+                                synchronized (vd) { src = vd.latest; }
+                                if (src != null && !src.isRecycled()) {
+                                    Bitmap thumb = Bitmap.createScaledBitmap(src, Math.max(1, tw), Math.max(1, th), true);
+                                    ((OverlayView) overlayView).setFrame(thumb);
+                                    overlayHasFrame = true;
+                                }
+                                overlayTicks++;
+                            } catch (Throwable ignored) {}
+                            if (overlayShown && overlayHandler != null) overlayHandler.postDelayed(this, 250);
+                        }
+                    };
+                    overlayHandler.post(overlayTick);
+                }
+            });
+        } catch (Throwable t) {
+            return err("overlay_failed", String.valueOf(t));
+        }
+        return "{\"ok\":true,\"cmd\":\"overlay_show\",\"display\":" + displayId
+            + ",\"x\":" + fx + ",\"y\":" + fy + ",\"width\":" + fw + ",\"height\":" + fh + "}";
+    }
+
+    static void hideOverlayQuiet() {
+        try {
+            runOverlay(new Runnable() {
+                @Override public void run() { removeOverlayInternal(); }
+            });
+        } catch (Throwable ignored) { removeOverlayInternal(); }
+    }
+
+    static String hideOverlay() {
+        try {
+            runOverlay(new Runnable() {
+                @Override public void run() { removeOverlayInternal(); }
+            });
+        } catch (Throwable t) {
+            return err("overlay_failed", String.valueOf(t));
+        }
+        return "{\"ok\":true,\"cmd\":\"overlay_hide\"}";
+    }
+
+    static String overlayStatus() {
+        String pos = "";
+        if (overlayLp != null) pos = ",\"x\":" + overlayLp.x + ",\"y\":" + overlayLp.y + ",\"width\":" + overlayLp.width + ",\"height\":" + overlayLp.height;
+        return "{\"ok\":true,\"cmd\":\"overlay_status\",\"shown\":" + jbool(overlayShown)
+            + ",\"display\":" + overlayDisplay + ",\"has_frame\":" + jbool(overlayHasFrame)
+            + ",\"ticks\":" + overlayTicks + pos + "}";
+    }
+
     // ---------- command dispatch ----------
     static String handle(Map<String, Object> req) {
         String cmd = str(req.get("cmd"));
@@ -811,6 +1051,16 @@ public class UiDaemon {
             }
             if ("vdisplay_list".equals(cmd)) {
                 return listVDisplays();
+            }
+            if ("overlay_show".equals(cmd)) {
+                return showOverlay(intOf(req.get("display"), -1), intOf(req.get("x"), 24), intOf(req.get("y"), 120),
+                    intOf(req.get("width"), 270), intOf(req.get("height"), 0));
+            }
+            if ("overlay_hide".equals(cmd)) {
+                return hideOverlay();
+            }
+            if ("overlay_status".equals(cmd)) {
+                return overlayStatus();
             }
             if ("tap".equals(cmd)) {
                 int x, y, display = intOf(req.get("display"), -1);
@@ -917,7 +1167,9 @@ public class UiDaemon {
                     if (v == null) return err("not_found", "no such virtual display: " + display);
                     long dl = SystemClock.uptimeMillis() + 1500;
                     while (v.latest == null && SystemClock.uptimeMillis() < dl) sleep(30);
-                    if (v.latest != null) bmp = v.latest.copy(Bitmap.Config.ARGB_8888, false);
+                    synchronized (v) {
+                        if (v.latest != null) bmp = v.latest.copy(Bitmap.Config.ARGB_8888, false);
+                    }
                 } else {
                     bmp = automation.takeScreenshot();
                 }
