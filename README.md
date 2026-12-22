@@ -82,6 +82,15 @@ andcli overlay hide
 - `overlay show` without `--display` uses the most recently created virtual display.
 - `overlay hide` removes the window; `overlay status` reports `shown`, `display`, `has_frame`, `ticks`, position and size.
 
+## Lock screen / screen off behavior
+
+- Virtual displays are kept awake with a per-display `IPowerManager.userActivity(displayId, uptime, EVENT_TOUCH, 0)` pulse every 4 s (Mika `DisplayAwake` approach), started on `vdisplay create` and stopped on destroy.
+- Before injecting input or launching an app on a virtual display, the daemon checks whether the main screen is interactive and waits ~500 ms after a per-display wake if available.
+- On this Android 14 device `IPowerManager` has no `wakeUpWithDisplayId`; only `wakeUp/4` (which lights the main screen) exists, so it is not used.
+- Verified with the keyguard showing (`isKeyguardShowing=true`, screen awake): `observe` / `tap` / `key` / `wait` / `screenshot` on the virtual display all work; the main screen (`--display 0`) only sees the keyguard.
+- If the device fully enters Dozing (screen off), Android 14 has no way to wake only the virtual display group; input may be dropped until the main screen wakes. On Android 16+ the daemon will use `wakeUpWithDisplayId` automatically if the device exposes it.
+- For main-display automation (`--display 0`), the keyguard blocks app interaction as usual; use a virtual display for lock-screen/background work.
+
 All commands print a single JSON object; exit code 1 when `ok=false`.
 
 ## Notes

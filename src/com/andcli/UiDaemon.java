@@ -57,6 +57,11 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 public class UiDaemon {
     static final int PORT = 17891;
@@ -88,6 +93,13 @@ public class UiDaemon {
     static DisplayManager displayManager;
     static HandlerThread frameThread;
     static android.os.Handler frameHandler;
+    static Object powerService;
+    static java.lang.reflect.Method userActivityMethod;
+    static java.lang.reflect.Method wakeDisplayMethod;
+    static java.lang.reflect.Method isInteractiveMethod;
+    static ScheduledExecutorService awakeExec;
+    static final ConcurrentHashMap<Integer, ScheduledFuture<?>> awakeTasks = new ConcurrentHashMap<>();
+    static final ConcurrentHashMap<Integer, Long> displayWokeAt = new ConcurrentHashMap<>();
     static HandlerThread overlayThread;
     static Handler overlayHandler;
     static WindowManager overlayWm;
@@ -179,6 +191,7 @@ public class UiDaemon {
         });
         automation = a;
         try { dm(); } catch (Throwable ignored) {}
+        initPower();
         // screen size: physical size from wm size, fallback to resources
         try {
             String ws = execShell("wm size");
@@ -622,6 +635,114 @@ public class UiDaemon {
     }
 
 
+
+    // ---------- display keep-awake (borrowed from Mika DisplayAwake/DisplayWake) ----------
+    static void initPower() {
+        try {
+            Object binder = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "power");
+            powerService = Class.forName("android.os.IPowerManager$Stub").getMethod("asInterface", android.os.IBinder.class).invoke(null, binder);
+            for (java.lang.reflect.Method m : powerService.getClass().getMethods()) {
+                String n = m.getName();
+                if (n.equals("userActivity") && m.getParameterTypes().length == 4
+                        && m.getParameterTypes()[0] == int.class && m.getParameterTypes()[1] == long.class) {
+                    userActivityMethod = m;
+                } else if (n.equals("wakeUpWithDisplayId") && m.getParameterTypes().length == 5) {
+                    wakeDisplayMethod = m;
+                } else if (n.equals("isInteractive") && m.getParameterTypes().length == 0) {
+                    isInteractiveMethod = m;
+                }
+            }
+        } catch (Throwable t) { /* keep-awake unavailable */ }
+    }
+
+    static boolean mainInteractive() {
+        try {
+            if (powerService != null && isInteractiveMethod != null) {
+                Object r = isInteractiveMethod.invoke(powerService);
+                if (r instanceof Boolean) return (Boolean) r;
+            }
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
+    static void pokeDisplay(int displayId) {
+        if (powerService == null || userActivityMethod == null) return;
+        try {
+            userActivityMethod.invoke(powerService, displayId, SystemClock.uptimeMillis(), 2, 0);
+        } catch (Throwable ignored) {}
+    }
+
+    static boolean wakeDisplayGroup(int displayId) {
+        if (powerService == null || wakeDisplayMethod == null) return false;
+        try {
+            wakeDisplayMethod.invoke(powerService, SystemClock.uptimeMillis(), 2, "andcli:wake", "com.android.shell", displayId);
+            return true;
+        } catch (Throwable t) { return false; }
+    }
+
+    static void startDisplayAwake(final int displayId) {
+        if (awakeExec == null) {
+            awakeExec = Executors.newSingleThreadScheduledExecutor(new java.util.concurrent.ThreadFactory() {
+                @Override public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "andcli-display-awake");
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
+        }
+        ScheduledFuture<?> f = awakeExec.scheduleAtFixedRate(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (!vdisplays.containsKey(displayId)) return;
+                    if (!mainInteractive()) wakeDisplayGroup(displayId);
+                    pokeDisplay(displayId);
+                } catch (Throwable ignored) {}
+            }
+        }, 0, 4000, TimeUnit.MILLISECONDS);
+        awakeTasks.put(displayId, f);
+    }
+
+    static void stopDisplayAwake(int displayId) {
+        ScheduledFuture<?> f = awakeTasks.remove(displayId);
+        if (f != null) f.cancel(false);
+        displayWokeAt.remove(displayId);
+    }
+
+    /** Call before injecting input / launching onto a virtual display when the main screen may be off or locked. */
+    static void beforeDisplayUse(int displayId) {
+        if (displayId <= 0 || !vdisplays.containsKey(displayId)) return;
+        if (mainInteractive()) { displayWokeAt.remove(displayId); return; }
+        Long at = displayWokeAt.get(displayId);
+        if (at == null) {
+            if (wakeDisplayGroup(displayId)) {
+                displayWokeAt.put(displayId, SystemClock.uptimeMillis());
+                at = displayWokeAt.get(displayId);
+            } else return;
+        }
+        long left = at + 500 - SystemClock.uptimeMillis();
+        if (left > 0) sleep(left);
+    }
+
+    static String powerInfo() {
+        StringBuilder sb = new StringBuilder("{\"ok\":true,\"cmd\":\"power_info\",\"userActivity\":")
+            .append(userActivityMethod != null).append(",\"wakeUpWithDisplayId\":").append(wakeDisplayMethod != null)
+            .append(",\"isInteractive\":").append(mainInteractive())
+            .append(",\"methods\":[");
+        boolean first = true;
+        if (powerService != null) {
+            for (java.lang.reflect.Method m : powerService.getClass().getMethods()) {
+                String n = m.getName();
+                if (n.toLowerCase().contains("wake") || n.toLowerCase().contains("useractivity") || n.toLowerCase().contains("interactive")) {
+                    if (!first) sb.append(",");
+                    first = false;
+                    sb.append(q(n + "/" + m.getParameterTypes().length));
+                }
+            }
+        }
+        sb.append("]}");
+        return sb.toString();
+    }
+
     // ---------- virtual display ----------
     static DisplayManager dm() {
         if (displayManager != null) return displayManager;
@@ -749,6 +870,7 @@ public class UiDaemon {
         vdisplays.put(id, v);
         setFullscreenWindowingMode(id);
         setImePolicy(id);
+        startDisplayAwake(id);
         return "{\"ok\":true,\"cmd\":\"vdisplay_create\",\"display\":" + id
             + ",\"width\":" + w + ",\"height\":" + h + ",\"dpi\":" + dpi
             + ",\"ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
@@ -757,6 +879,7 @@ public class UiDaemon {
     static String destroyVDisplay(int id) {
         VDisplay v = vdisplays.remove(id);
         if (v == null) return err("not_found", "no such virtual display: " + id);
+        stopDisplayAwake(id);
         try { if (v.reader != null) v.reader.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
         try { if (v.vd != null) v.vd.release(); } catch (Throwable ignored) {}
         try { if (v.reader != null) v.reader.close(); } catch (Throwable ignored) {}
@@ -787,6 +910,7 @@ public class UiDaemon {
             return "{\"ok\":true,\"cmd\":\"launch\",\"package\":" + q(pkg) + ",\"display\":0,\"output\":" + q(trim(out, 300)) + "}";
         }
         if (!vdisplays.containsKey(displayId)) return err("not_found", "no such virtual display: " + displayId);
+        beforeDisplayUse(displayId);
         String resolved = execShell("cmd package resolve-activity --brief " + pkg + " 2>&1");
         String comp = "";
         for (String line : resolved.split("\n")) {
@@ -1062,6 +1186,9 @@ public class UiDaemon {
             if ("overlay_status".equals(cmd)) {
                 return overlayStatus();
             }
+            if ("power_info".equals(cmd)) {
+                return powerInfo();
+            }
             if ("tap".equals(cmd)) {
                 int x, y, display = intOf(req.get("display"), -1);
                 String ref = str(req.get("ref"));
@@ -1075,6 +1202,7 @@ public class UiDaemon {
                     if (x < 0 || y < 0) return err("bad_args", "need x,y or ref");
                 }
                 if (display < 0) display = 0;
+                beforeDisplayUse(display);
                 int hold = intOf(req.get("hold"), 0);
                 long ms = tapAt(x, y, hold, display);
                 if (ms < 0) return err("inject_failed", "injectInputEvent returned false");
@@ -1086,6 +1214,7 @@ public class UiDaemon {
                 int ms = intOf(req.get("ms"), 300);
                 if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) return err("bad_args", "need x1,y1,x2,y2");
                 int display = intOf(req.get("display"), 0);
+                beforeDisplayUse(display);
                 long took = swipeAt(x1, y1, x2, y2, ms, display);
                 if (took < 0) return err("inject_failed", "injectInputEvent returned false");
                 return "{\"ok\":true,\"cmd\":\"swipe\",\"display\":" + display + ",\"inject_ms\":" + took + "}";
@@ -1117,6 +1246,7 @@ public class UiDaemon {
                     else return err("bad_args", "unknown key name: " + name);
                 }
                 if (code < 0) return err("bad_args", "need key name or code");
+                beforeDisplayUse(display);
                 boolean ok = injectKeyCode(code, display);
                 if (!ok) return err("inject_failed", "injectInputEvent returned false");
                 return "{\"ok\":true,\"cmd\":\"key\",\"code\":" + code + ",\"display\":" + display + ",\"inject_ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
