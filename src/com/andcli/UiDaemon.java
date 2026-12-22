@@ -1313,6 +1313,72 @@ public class UiDaemon {
         try { return o instanceof Number ? ((Number) o).longValue() : Long.parseLong(o.toString()); } catch (Throwable t) { return def; }
     }
 
+
+    // ---------- ML Kit OCR via the companion app process (127.0.0.1:17892) ----------
+    static String callOcrServer(byte[] imageBytes) {
+        java.net.Socket sock = new java.net.Socket();
+        try {
+            sock.connect(new java.net.InetSocketAddress("127.0.0.1", 17892), 800);
+            sock.setSoTimeout(25000);
+            java.io.OutputStream out = sock.getOutputStream();
+            out.write("{\"cmd\":\"ocr\"}\n".getBytes(StandardCharsets.UTF_8));
+            java.io.DataOutputStream dos = new java.io.DataOutputStream(out);
+            dos.writeInt(imageBytes.length);
+            dos.write(imageBytes);
+            dos.flush();
+            BufferedReader r = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+            return r.readLine();
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            try { sock.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    static String ocrCmd(Map<String, Object> req, long t0) {
+        int display = intOf(req.get("display"), 0);
+        long tShot = SystemClock.uptimeMillis();
+        Bitmap bmp = null;
+        if (display != 0) {
+            VDisplay v = vdisplays.get(display);
+            if (v == null) return err("not_found", "no such virtual display: " + display);
+            touchDisplay(display);
+            long dl = SystemClock.uptimeMillis() + 1500;
+            while (v.latest == null && SystemClock.uptimeMillis() < dl) sleep(30);
+            synchronized (v) {
+                if (v.latest != null) bmp = v.latest.copy(Bitmap.Config.ARGB_8888, false);
+            }
+        } else {
+            bmp = automation.takeScreenshot();
+        }
+        long shotMs = SystemClock.uptimeMillis() - tShot;
+        if (bmp == null) return err("screenshot_failed", "no frame available");
+        byte[] jpeg;
+        try {
+            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+            bmp.compress(Bitmap.CompressFormat.JPEG, 92, baos);
+            jpeg = baos.toByteArray();
+        } finally {
+            try { bmp.recycle(); } catch (Throwable ignored) {}
+        }
+        String resp = callOcrServer(jpeg);
+        if (resp == null) {
+            // start the OCR companion app (foreground service starts from MainActivity)
+            execShell("am start -n com.andcli/.MainActivity >/dev/null 2>&1");
+            for (int i = 0; i < 20 && resp == null; i++) {
+                sleep(250);
+                resp = callOcrServer(jpeg);
+            }
+        }
+        if (resp == null) return err("ocr_unavailable", "ML Kit OCR service not reachable on 127.0.0.1:17892 (install/start com.andcli app)");
+        long totalMs = SystemClock.uptimeMillis() - t0;
+        if (resp.startsWith("{\"ok\":true,")) {
+            resp = "{\"ok\":true,\"display\":" + display + "," + resp.substring("{\"ok\":true,".length());
+            if (resp.endsWith("}")) resp = resp.substring(0, resp.length() - 1) + ",\"shot_ms\":" + shotMs + ",\"total_ms\":" + totalMs + "}";
+        }
+        return resp;
+    }
+
     // ---------- command dispatch ----------
     static String handle(Map<String, Object> req) {
         String cmd = str(req.get("cmd"));
@@ -1525,6 +1591,9 @@ public class UiDaemon {
                 long ts3 = SystemClock.uptimeMillis();
                 return "{\"ok\":true,\"cmd\":\"screenshot\",\"path\":" + q(path) + ",\"width\":" + w + ",\"height\":" + h
                     + ",\"shot_ms\":" + (ts2 - ts) + ",\"save_ms\":" + (ts3 - ts2) + "}";
+            }
+            if ("ocr".equals(cmd)) {
+                return ocrCmd(req, t0);
             }
             if ("wait".equals(cmd)) {
                 return waitCmd(req, t0);

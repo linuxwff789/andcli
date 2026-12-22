@@ -50,18 +50,34 @@ def ping():
         return None
 
 
+def apk_path():
+    r = su("pm path com.andcli 2>/dev/null")
+    for line in r.stdout.splitlines():
+        if line.startswith("package:"):
+            p = line.split(":", 1)[1].strip()
+            if p and su("test -r %s && echo ok" % p).stdout.strip() == "ok":
+                return p
+    return None
+
+
 def deploy():
-    if not os.path.exists(DEX):
-        sys.exit("missing %s — run ~/dev/andcli/build.sh" % DEX)
-    r = su("mkdir -p %s && chmod 777 %s && cp %s %s/classes.dex && chmod 644 %s/classes.dex" % (TMP, TMP, DEX, TMP, TMP))
-    if r.returncode != 0:
-        sys.exit("deploy failed: " + (r.stderr or r.stdout))
+    su("mkdir -p %s && chmod 777 %s" % (TMP, TMP))
+    apk = apk_path()
+    if apk:
+        classpath = apk
+    else:
+        if not os.path.exists(DEX):
+            sys.exit("missing %s — run ~/dev/andcli/build.sh or install the andcli APK" % DEX)
+        r = su("cp %s %s/classes.dex && chmod 644 %s/classes.dex" % (DEX, TMP, TMP))
+        if r.returncode != 0:
+            sys.exit("deploy failed: " + (r.stderr or r.stdout))
+        classpath = TMP + "/classes.dex"
     script = """#!/system/bin/sh
 cd %s
-export CLASSPATH=%s/classes.dex
+export CLASSPATH=%s
 nohup /system/bin/app_process /system/bin com.andcli.UiDaemon >> %s/daemon.log 2>&1 &
 echo $! > %s/daemon.pid
-""" % (TMP, TMP, TMP, TMP)
+""" % (TMP, classpath, TMP, TMP)
     subprocess.run(["su", "-c", "cat > %s/start.sh" % TMP], input=script, text=True, check=True)
     su("chmod 755 %s/start.sh" % TMP)
 
@@ -306,19 +322,28 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
             out({"ok": False, "error": "usage: andcli sh <cmdline>"})
         out(call({"cmd": "sh", "cmdline": " ".join(pos)}, timeout=30), pretty)
     elif cmd == "ocr":
-        import shutil, re
-        tess = shutil.which("tesseract")
-        if not tess:
-            out({"ok": False, "error": "tesseract not installed; run: pkg install tesseract"})
         d = disp(opts)
+        # 1) ML Kit OCR via the companion app (ML Kit Chinese + Latin, bundled)
+        r = call({"cmd": "ocr", "display": d}, timeout=35)
+        if r.get("ok"):
+            if opts.get("text-only"):
+                print("\n".join(e.get("text", "") for e in r.get("lines", [])))
+            else:
+                out(r, pretty)
+            return
+        # 2) fallback: Termux tesseract if installed
+        import shutil
+        tess = shutil.which("tesseract")
+        if not tess or r.get("code") == "not_found":
+            out(r, pretty)
         lang = str(opts.get("lang", "chi_sim+eng"))
         psm = str(opts.get("psm", "6"))
         minconf = float(opts.get("min-conf", 30))
         png = TMP + "/ocr.png"
         t0 = time.time()
-        r = call({"cmd": "screenshot", "path": png, "display": d}, timeout=20)
-        if not r.get("ok"):
-            out(r, pretty)
+        sr = call({"cmd": "screenshot", "path": png, "display": d}, timeout=20)
+        if not sr.get("ok"):
+            out(sr, pretty)
         shot_ms = (time.time() - t0) * 1000
         t1 = time.time()
         p = subprocess.run([tess, png, "stdout", "-l", lang, "--psm", psm, "tsv"],
@@ -344,7 +369,6 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
             if ent is None:
                 ent = {"words": [], "conf": [], "l": left, "t": top, "r": left + w, "b": top + h}
                 lines[key] = ent
-            # smart join: no space between CJK tokens
             prev = ent["words"][-1] if ent["words"] else ""
             def is_cjk(ch):
                 return "\u4e00" <= ch <= "\u9fff" or "\u3000" <= ch <= "\u30ff"
@@ -368,8 +392,8 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
         if opts.get("text-only"):
             print("\n".join(e["text"] for e in out_lines))
             return
-        out({"ok": True, "cmd": "ocr", "display": d,
-             "width": r.get("width"), "height": r.get("height"),
+        out({"ok": True, "cmd": "ocr", "engine": "tesseract", "display": d,
+             "width": sr.get("width"), "height": sr.get("height"),
              "lang": lang, "psm": psm, "count": len(out_lines), "lines": out_lines,
              "timing": {"shot_ms": round(shot_ms), "ocr_ms": round(ocr_ms)}}, pretty)
     elif cmd == "stats":

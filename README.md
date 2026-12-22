@@ -99,7 +99,25 @@ andcli overlay hide
 - **`stats`** shows daemon memory, keepawake, overlay and virtual displays.
 - Crash handler logs uncaught exceptions to `daemon.log`; `stop` cleans up displays/overlay/keep-awake.
 
-## OCR fallback
+## Bundled APK: daemon + ML Kit OCR
+
+The repository now builds a single Android APK (`app-debug.apk`, published as `andcli.apk`) that contains:
+
+- `com.andcli.UiDaemon` — the shell-side automation daemon (tree read, input injection, virtual display, overlay, keep-awake), launchable with `CLASSPATH=<base.apk> app_process /system/bin com.andcli.UiDaemon`.
+- `com.andcli.OcrService` — a foreground service running **ML Kit Text Recognition v2 Chinese + Latin** (same engines as Mika, bundled on-device) and listening on `127.0.0.1:17892`.
+- `com.andcli.MainActivity` — starts the OCR service and shows its status.
+
+Install and use:
+
+```sh
+su -c 'pm install -r andcli.apk'
+andcli start          # if com.andcli is installed, the daemon runs directly from the APK classes.dex
+andcli ocr --display 6
+```
+
+`andcli ocr` sends a screenshot to the daemon, which forwards the JPEG to `127.0.0.1:17892`; if the OCR service is not running the daemon starts `com.andcli/.MainActivity` automatically. `--text-only` still works; tesseract is kept as a fallback if ML Kit is unavailable.
+
+## OCR fallback (tesseract)
 
 ```sh
 andcli ocr --display 6 --lang chi_sim+eng --psm 6 --min-conf 40

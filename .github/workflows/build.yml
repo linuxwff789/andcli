@@ -38,6 +38,13 @@ jobs:
           ls -la build/classes.dex
           sha256sum build/classes.dex | tee build/classes.dex.sha256
 
+      - name: Build Android APK (daemon + ML Kit OCR)
+        run: |
+          set -e
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          ls -la app/build/outputs/apk/debug/
+
       - name: Package dist
         run: |
           set -e
@@ -46,6 +53,7 @@ jobs:
           cp andcli dist/
           cp install.sh dist/
           cp README.md dist/
+          cp app/build/outputs/apk/debug/app-debug.apk dist/andcli.apk
           chmod +x dist/andcli dist/install.sh
           tar -C dist -czf andcli-dist.tar.gz .
 
@@ -57,6 +65,7 @@ jobs:
             andcli-dist.tar.gz
             build/classes.dex
             build/classes.dex.sha256
+            app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
       - name: Get version
@@ -76,6 +85,7 @@ jobs:
             andcli-dist.tar.gz
             build/classes.dex
             build/classes.dex.sha256
+            app/build/outputs/apk/debug/app-debug.apk
           name: andcli v${{ steps.ver.outputs.version }}
           body: |
             ## andcli v${{ steps.ver.outputs.version }}
