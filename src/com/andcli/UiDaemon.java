@@ -6,7 +6,13 @@ import android.content.AttributionSource;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.graphics.Bitmap;
+import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
+import android.media.Image;
+import android.media.ImageReader;
+import android.view.Surface;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.HandlerThread;
@@ -56,10 +62,26 @@ public class UiDaemon {
     static final LinkedHashMap<String, Elem> refs = new LinkedHashMap<>();
     static int screenW = 1080, screenH = 2400;
 
+    static class VDisplay {
+        int id, width, height, dpi;
+        VirtualDisplay vd;
+        ImageReader reader;
+        Surface surface;
+        volatile long lastFrameAt = 0;
+        volatile int frameCount = 0;
+        volatile Bitmap latest;
+        long lastConvertAt = 0;
+    }
+    static final LinkedHashMap<Integer, VDisplay> vdisplays = new LinkedHashMap<>();
+    static DisplayManager displayManager;
+    static HandlerThread frameThread;
+    static android.os.Handler frameHandler;
+
     static class Elem {
         String ref, role, label, desc, rid, cls, hint;
         int x1, y1, x2, y2;
         boolean clickable, longClickable, editable, scrollable, checkable, checked, focused, enabled, secret;
+        int display;
         AccessibilityNodeInfo node;
         int centerX() { return (x1 + x2) / 2; }
         int centerY() { return (y1 + y2) / 2; }
@@ -133,6 +155,7 @@ public class UiDaemon {
             }
         });
         automation = a;
+        try { dm(); } catch (Throwable ignored) {}
         // screen size: physical size from wm size, fallback to resources
         try {
             String ws = execShell("wm size");
@@ -228,6 +251,7 @@ public class UiDaemon {
         int nodeCount = 0;
         boolean truncated = false;
         final int maxElems;
+        int displayId = 0;
         Builder(int maxElems) { this.maxElems = maxElems; }
 
         void mix(String s) {
@@ -273,6 +297,7 @@ public class UiDaemon {
                     e.x1 = r.left; e.y1 = r.top; e.x2 = r.right; e.y2 = r.bottom;
                     e.clickable = clickable; e.longClickable = longClickable; e.editable = editable; e.scrollable = scrollable;
                     e.checkable = checkable; e.checked = checked; e.focused = focused; e.enabled = enabled; e.secret = secret;
+                    e.display = displayId;
                     e.node = n;
                     elems.add(e); map.put(e.ref, e);
                 }
@@ -308,10 +333,11 @@ public class UiDaemon {
         }
     }
 
-    static TreeResult readTree(int maxElems, boolean includeTexts) {
+    static TreeResult readTree(int maxElems, boolean includeTexts, int targetDisplay) {
         TreeResult tr = new TreeResult();
         long t0 = SystemClock.uptimeMillis();
         Builder b = new Builder(maxElems);
+        b.displayId = targetDisplay;
         List<String> texts = includeTexts ? new ArrayList<String>() : null;
         StringBuilder windowsJson = new StringBuilder();
         String focusPkg = "", focusTitle = "", focusClass = "";
@@ -324,6 +350,7 @@ public class UiDaemon {
             List<Object[]> flat = new ArrayList<>();
             for (int di = 0; di < all.size(); di++) {
                 int displayId = all.keyAt(di);
+                if (displayId != targetDisplay) continue;
                 List<AccessibilityWindowInfo> ws = all.valueAt(di);
                 if (ws == null) continue;
                 displayCount++;
@@ -378,7 +405,12 @@ public class UiDaemon {
             StringBuilder sb = new StringBuilder(16384);
             sb.append("{\"ok\":true,\"cmd\":\"observe\",\"snapshot\":").append(snapshotSeq + 1);
             sb.append(",\"ts\":").append(System.currentTimeMillis());
-            sb.append(",\"display\":0,\"screen\":{\"width\":").append(screenW).append(",\"height\":").append(screenH).append("}");
+            int sw = screenW, sh = screenH;
+            if (targetDisplay != 0 && vdisplays.containsKey(targetDisplay)) {
+                VDisplay vd = vdisplays.get(targetDisplay);
+                if (vd != null) { sw = vd.width; sh = vd.height; }
+            }
+            sb.append(",\"display\":").append(targetDisplay).append(",\"screen\":{\"width\":").append(sw).append(",\"height\":").append(sh).append("}");
             sb.append(",\"focus\":{\"pkg\":").append(q(focusPkg)).append(",\"title\":").append(q(focusTitle)).append(",\"class\":").append(q(focusClass)).append("}");
             sb.append(",\"hash\":").append(q(Long.toHexString(b.hash)));
             sb.append(",\"windows\":").append(windowsJson);
@@ -421,28 +453,70 @@ public class UiDaemon {
     // ---------- actions ----------
     static void sleep(long ms) { try { Thread.sleep(ms); } catch (InterruptedException ignored) {} }
 
-    static boolean inject(InputEvent ev, boolean sync) {
-        try { return automation.injectInputEvent(ev, sync); }
-        catch (Throwable t) { return false; }
+    static java.lang.reflect.Method inputManagerInject;
+    static Object inputManagerInstance;
+
+    static boolean setEventDisplay(InputEvent ev, int displayId) {
+        if (displayId == 0) return true;
+        try {
+            java.lang.reflect.Method m = null;
+            try { m = ev.getClass().getMethod("setDisplayId", int.class); } catch (NoSuchMethodException e) {
+                m = InputEvent.class.getMethod("setDisplayId", int.class);
+            }
+            m.invoke(ev, displayId);
+            return true;
+        } catch (Throwable t) { return false; }
     }
 
-    static long tapAt(int x, int y, int holdMs) {
+    static Object inputManager() {
+        if (inputManagerInstance != null) return inputManagerInstance;
+        try {
+            Class<?> c = Class.forName("android.hardware.input.InputManagerGlobal");
+            inputManagerInstance = c.getMethod("getInstance").invoke(null);
+        } catch (Throwable t) {
+            try {
+                Class<?> c = Class.forName("android.hardware.input.InputManager");
+                inputManagerInstance = c.getMethod("getInstance").invoke(null);
+            } catch (Throwable t2) { return null; }
+        }
+        return inputManagerInstance;
+    }
+
+    /** mode: 0=async, 1=wait_for_result, 2=wait_for_finish */
+    static boolean inject(InputEvent ev, int displayId, int mode) {
+        if (displayId == 0) {
+            try { return automation.injectInputEvent(ev, mode == 2); }
+            catch (Throwable t) { return false; }
+        }
+        try {
+            if (!setEventDisplay(ev, displayId)) return false;
+            Object im = inputManager();
+            if (im == null) return false;
+            if (inputManagerInject == null) {
+                inputManagerInject = im.getClass().getMethod("injectInputEvent", InputEvent.class, int.class);
+            }
+            Object r = inputManagerInject.invoke(im, ev, mode);
+            return r instanceof Boolean && (Boolean) r;
+        } catch (Throwable t) { return false; }
+    }
+
+    static long tapAt(int x, int y, int holdMs, int displayId) {
         long t0 = SystemClock.uptimeMillis();
         long down = SystemClock.uptimeMillis();
         MotionEvent e1 = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x, y, 0);
-        boolean ok = inject(e1, true); e1.recycle();
+        boolean ok = inject(e1, displayId, 2); e1.recycle();
         if (holdMs > 0) sleep(holdMs);
         long up = SystemClock.uptimeMillis();
         MotionEvent e2 = MotionEvent.obtain(down, up, MotionEvent.ACTION_UP, x, y, 0);
-        ok = inject(e2, true) && ok; e2.recycle();
+        ok = inject(e2, displayId, 2) && ok; e2.recycle();
         return ok ? SystemClock.uptimeMillis() - t0 : -1;
     }
 
-    static long swipeAt(int x1, int y1, int x2, int y2, int durationMs) {
+    static long swipeAt(int x1, int y1, int x2, int y2, int durationMs, int displayId) {
         long t0 = SystemClock.uptimeMillis();
         long down = t0;
         MotionEvent d = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x1, y1, 0);
-        boolean ok = inject(d, true); d.recycle();
+        boolean ok = inject(d, displayId, 2); d.recycle();
         int steps = Math.max(2, durationMs / 16);
         for (int i = 1; i <= steps; i++) {
             float f = i / (float) steps;
@@ -452,39 +526,41 @@ public class UiDaemon {
             long target = down + (long) (durationMs * f);
             if (target > now) sleep(target - now);
             MotionEvent m = MotionEvent.obtain(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, x, y, 0);
-            inject(m, false); m.recycle();
+            inject(m, displayId, 0); m.recycle();
         }
         long up = Math.max(SystemClock.uptimeMillis(), down + durationMs);
         MotionEvent u = MotionEvent.obtain(down, up, MotionEvent.ACTION_UP, x2, y2, 0);
-        ok = inject(u, true) && ok; u.recycle();
+        ok = inject(u, displayId, 2) && ok; u.recycle();
         return ok ? SystemClock.uptimeMillis() - t0 : -1;
     }
 
-    static boolean injectKeyCode(int code) {
+    static boolean injectKeyCode(int code, int displayId) {
         long t = SystemClock.uptimeMillis();
         KeyEvent d = new KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0);
-        boolean ok = inject(d, true);
+        boolean ok = inject(d, displayId, 2);
         KeyEvent u = new KeyEvent(t, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0);
-        ok = inject(u, true) && ok;
+        ok = inject(u, displayId, 2) && ok;
         return ok;
     }
 
-    static boolean injectAscii(String text) {
+    static boolean injectAscii(String text, int displayId) {
         KeyCharacterMap map = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
         char[] chars = text.toCharArray();
         KeyEvent[] evs = map.getEvents(chars);
         if (evs == null) return false;
         boolean ok = true;
         for (KeyEvent e : evs) {
-            ok = inject(e, true) && ok;
+            ok = inject(e, displayId, 2) && ok;
         }
         return ok;
     }
 
-    static AccessibilityNodeInfo findFocusedEditable() {
+    static AccessibilityNodeInfo findFocusedEditable(int targetDisplay) {
         try {
             SparseArray<List<AccessibilityWindowInfo>> all = automation.getWindowsOnAllDisplays();
             for (int di = 0; di < all.size(); di++) {
+                int displayId = all.keyAt(di);
+                if (displayId != targetDisplay) continue;
                 List<AccessibilityWindowInfo> ws = all.valueAt(di);
                 if (ws == null) continue;
                 for (AccessibilityWindowInfo w : ws) {
@@ -522,6 +598,188 @@ public class UiDaemon {
         } catch (Throwable t) { return false; }
     }
 
+
+    // ---------- virtual display ----------
+    static DisplayManager dm() {
+        if (displayManager != null) return displayManager;
+        try {
+            if (shellContext == null) shellContext = makeShellContext(Looper.getMainLooper());
+            // Must bind DisplayManager to our shell context (package com.android.shell / uid 2000).
+            // getSystemService would bind it to the system context, whose package doesn't match uid 2000.
+            try {
+                java.lang.reflect.Constructor<DisplayManager> c = DisplayManager.class.getDeclaredConstructor(Context.class);
+                c.setAccessible(true);
+                displayManager = c.newInstance(shellContext);
+            } catch (Throwable t) {
+                Object o = shellContext.getSystemService(Context.DISPLAY_SERVICE);
+                if (o instanceof DisplayManager) displayManager = (DisplayManager) o;
+            }
+        } catch (Throwable ignored) {}
+        return displayManager;
+    }
+
+    static int virtualDisplayFlags(boolean trusted) {
+        int sdk = Build.VERSION.SDK_INT;
+        int flags = (1 << 0) | (1 << 3) | (1 << 6) | (1 << 7) | (1 << 8);
+        if (sdk >= 33) {
+            flags |= (1 << 13);
+            if (trusted) flags |= (1 << 10) | (1 << 11) | (1 << 12);
+        }
+        if (sdk >= 34 && trusted) flags |= (1 << 14) | (1 << 16);
+        return flags;
+    }
+
+    static void setFullscreenWindowingMode(int displayId) {
+        try {
+            Object wm = Class.forName("android.view.WindowManagerGlobal").getMethod("getWindowManagerService").invoke(null);
+            wm.getClass().getMethod("setWindowingMode", int.class, int.class).invoke(wm, displayId, 1);
+        } catch (Throwable t) {
+            execShell("wm set-display-windowing-mode -d " + displayId + " 1");
+        }
+    }
+
+    static void setImePolicy(int displayId) {
+        try {
+            Object wm = Class.forName("android.view.WindowManagerGlobal").getMethod("getWindowManagerService").invoke(null);
+            wm.getClass().getMethod("setDisplayImePolicy", int.class, int.class).invoke(wm, displayId, 0);
+        } catch (Throwable ignored) {}
+    }
+
+    static Bitmap imageToBitmap(Image image) {
+        int w = image.getWidth(), h = image.getHeight();
+        Image.Plane plane = image.getPlanes()[0];
+        java.nio.ByteBuffer buf = plane.getBuffer();
+        int rowStride = plane.getRowStride();
+        int pixelStride = plane.getPixelStride();
+        int[] pixels = new int[w * h];
+        byte[] row = new byte[rowStride];
+        for (int y = 0; y < h; y++) {
+            buf.position(y * rowStride);
+            int n = Math.min(rowStride, buf.remaining());
+            buf.get(row, 0, n);
+            int off = 0;
+            for (int x = 0; x < w; x++) {
+                int r = row[off] & 0xff, g = row[off + 1] & 0xff, b = row[off + 2] & 0xff, a = row[off + 3] & 0xff;
+                pixels[y * w + x] = (a << 24) | (r << 16) | (g << 8) | b;
+                off += pixelStride;
+            }
+        }
+        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        bmp.setPixels(pixels, 0, w, 0, 0, w, h);
+        return bmp;
+    }
+
+    static String createVDisplay(int w, int h, int dpi) {
+        long t0 = SystemClock.uptimeMillis();
+        DisplayManager manager = dm();
+        if (manager == null) return err("no_display_manager", "cannot get DisplayManager from shell context");
+        ImageReader reader = null;
+        Surface surface = null;
+        VirtualDisplay vd = null;
+        Throwable last = null;
+        try {
+            reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+            surface = reader.getSurface();
+            for (boolean trusted : new boolean[]{true, false}) {
+                try {
+                    int flags = virtualDisplayFlags(trusted);
+                    vd = manager.createVirtualDisplay("andcli-agent", w, h, dpi, surface, flags);
+                    if (vd != null) break;
+                } catch (Throwable t) { last = t; t.printStackTrace(); }
+            }
+        } catch (Throwable t) { last = t; t.printStackTrace(); }
+        if (vd == null) {
+            try { if (reader != null) reader.close(); } catch (Throwable ignored) {}
+            return err("create_failed", String.valueOf(last));
+        }
+        int id = vd.getDisplay().getDisplayId();
+        final VDisplay v = new VDisplay();
+        v.id = id; v.width = w; v.height = h; v.dpi = dpi; v.vd = vd; v.reader = reader; v.surface = surface;
+        if (frameThread == null) {
+            frameThread = new HandlerThread("andcli-frames");
+            frameThread.start();
+            frameHandler = new android.os.Handler(frameThread.getLooper());
+        }
+        reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
+            @Override public void onImageAvailable(ImageReader r) {
+                v.frameCount++;
+                v.lastFrameAt = SystemClock.uptimeMillis();
+                long now = SystemClock.uptimeMillis();
+                Image img = null;
+                try {
+                    img = r.acquireLatestImage();
+                    if (img != null && now - v.lastConvertAt >= 150) {
+                        v.lastConvertAt = now;
+                        Bitmap bmp = imageToBitmap(img);
+                        Bitmap old = v.latest;
+                        v.latest = bmp;
+                        if (old != null && !old.isRecycled()) old.recycle();
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (img != null) { try { img.close(); } catch (Throwable ignored) {} }
+                }
+            }
+        }, frameHandler);
+        vdisplays.put(id, v);
+        setFullscreenWindowingMode(id);
+        setImePolicy(id);
+        return "{\"ok\":true,\"cmd\":\"vdisplay_create\",\"display\":" + id
+            + ",\"width\":" + w + ",\"height\":" + h + ",\"dpi\":" + dpi
+            + ",\"ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
+    }
+
+    static String destroyVDisplay(int id) {
+        VDisplay v = vdisplays.remove(id);
+        if (v == null) return err("not_found", "no such virtual display: " + id);
+        try { if (v.reader != null) v.reader.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
+        try { if (v.vd != null) v.vd.release(); } catch (Throwable ignored) {}
+        try { if (v.reader != null) v.reader.close(); } catch (Throwable ignored) {}
+        try { if (v.latest != null && !v.latest.isRecycled()) v.latest.recycle(); } catch (Throwable ignored) {}
+        return "{\"ok\":true,\"cmd\":\"vdisplay_destroy\",\"display\":" + id + "}";
+    }
+
+    static String listVDisplays() {
+        StringBuilder sb = new StringBuilder("{\"ok\":true,\"cmd\":\"vdisplay_list\",\"displays\":[");
+        boolean first = true;
+        for (VDisplay v : vdisplays.values()) {
+            if (!first) sb.append(",");
+            first = false;
+            sb.append("{\"display\":").append(v.id)
+              .append(",\"width\":").append(v.width).append(",\"height\":").append(v.height)
+              .append(",\"dpi\":").append(v.dpi)
+              .append(",\"frames\":").append(v.frameCount)
+              .append(",\"last_frame_age_ms\":").append(v.lastFrameAt == 0 ? -1 : SystemClock.uptimeMillis() - v.lastFrameAt)
+              .append("}");
+        }
+        sb.append("]}");
+        return sb.toString();
+    }
+
+    static String launchOnDisplay(String pkg, int displayId) {
+        if (displayId == 0) {
+            String out = execShell("monkey -p " + pkg + " -c android.intent.category.LAUNCHER 1 2>&1");
+            return "{\"ok\":true,\"cmd\":\"launch\",\"package\":" + q(pkg) + ",\"display\":0,\"output\":" + q(trim(out, 300)) + "}";
+        }
+        if (!vdisplays.containsKey(displayId)) return err("not_found", "no such virtual display: " + displayId);
+        String resolved = execShell("cmd package resolve-activity --brief " + pkg + " 2>&1");
+        String comp = "";
+        for (String line : resolved.split("\n")) {
+            line = line.trim();
+            if (line.contains("/") && !line.startsWith("priority") && !line.contains(" ")) comp = line;
+        }
+        String cmd;
+        if (!comp.isEmpty()) {
+            cmd = "am start --display " + displayId + " -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n " + comp + " 2>&1";
+        } else {
+            cmd = "am start --display " + displayId + " -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p " + pkg + " 2>&1";
+        }
+        String out = execShell(cmd);
+        boolean ok = out.contains("Starting:") || out.contains("Status: ok") || out.contains("Warning: Activity not started");
+        if (!ok) return err("launch_failed", trim(out, 500));
+        return "{\"ok\":true,\"cmd\":\"launch\",\"package\":" + q(pkg) + ",\"display\":" + displayId + ",\"component\":" + q(comp) + ",\"output\":" + q(trim(out, 300)) + "}";
+    }
+
     // ---------- command dispatch ----------
     static String handle(Map<String, Object> req) {
         String cmd = str(req.get("cmd"));
@@ -536,47 +794,65 @@ public class UiDaemon {
                     + ",\"sdk\":" + Build.VERSION.SDK_INT + ",\"model\":" + q(Build.MODEL) + ",\"device\":" + q(Build.DEVICE)
                     + ",\"screen\":{\"width\":" + screenW + ",\"height\":" + screenH + "}"
                     + ",\"snapshot\":" + snapshotSeq + ",\"refs\":" + refs.size()
-                    + ",\"event_count\":" + eventCount + ",\"last_event_age_ms\":" + (lastEventAt == 0 ? -1 : now - lastEventAt) + "}";
+                    + ",\"event_count\":" + eventCount + ",\"last_event_age_ms\":" + (lastEventAt == 0 ? -1 : now - lastEventAt)
+                    + ",\"vdisplays\":" + vdisplays.size() + "}";
             }
             if ("observe".equals(cmd)) {
                 int max = intOf(req.get("max"), 250);
                 boolean texts = boolOf(req.get("texts"), false);
-                return readTree(max, texts).json;
+                int display = intOf(req.get("display"), 0);
+                return readTree(max, texts, display).json;
+            }
+            if ("vdisplay_create".equals(cmd)) {
+                return createVDisplay(intOf(req.get("width"), 1080), intOf(req.get("height"), 2400), intOf(req.get("dpi"), 356));
+            }
+            if ("vdisplay_destroy".equals(cmd)) {
+                return destroyVDisplay(intOf(req.get("display"), -1));
+            }
+            if ("vdisplay_list".equals(cmd)) {
+                return listVDisplays();
             }
             if ("tap".equals(cmd)) {
-                int x, y;
+                int x, y, display = intOf(req.get("display"), -1);
                 String ref = str(req.get("ref"));
                 if (ref != null && !ref.isEmpty()) {
                     Elem e = refs.get(ref);
                     if (e == null) return err("ref_not_found", "no such ref: " + ref + " (call observe first)");
                     x = e.centerX(); y = e.centerY();
+                    if (display < 0) display = e.display;
                 } else {
                     x = intOf(req.get("x"), -1); y = intOf(req.get("y"), -1);
                     if (x < 0 || y < 0) return err("bad_args", "need x,y or ref");
                 }
+                if (display < 0) display = 0;
                 int hold = intOf(req.get("hold"), 0);
-                long ms = tapAt(x, y, hold);
+                long ms = tapAt(x, y, hold, display);
                 if (ms < 0) return err("inject_failed", "injectInputEvent returned false");
-                return "{\"ok\":true,\"cmd\":\"tap\",\"x\":" + x + ",\"y\":" + y + ",\"hold_ms\":" + hold + ",\"inject_ms\":" + ms + "}";
+                return "{\"ok\":true,\"cmd\":\"tap\",\"x\":" + x + ",\"y\":" + y + ",\"display\":" + display + ",\"hold_ms\":" + hold + ",\"inject_ms\":" + ms + "}";
             }
             if ("swipe".equals(cmd)) {
                 int x1 = intOf(req.get("x1"), -1), y1 = intOf(req.get("y1"), -1);
                 int x2 = intOf(req.get("x2"), -1), y2 = intOf(req.get("y2"), -1);
                 int ms = intOf(req.get("ms"), 300);
                 if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) return err("bad_args", "need x1,y1,x2,y2");
-                long took = swipeAt(x1, y1, x2, y2, ms);
+                int display = intOf(req.get("display"), 0);
+                long took = swipeAt(x1, y1, x2, y2, ms, display);
                 if (took < 0) return err("inject_failed", "injectInputEvent returned false");
-                return "{\"ok\":true,\"cmd\":\"swipe\",\"inject_ms\":" + took + "}";
+                return "{\"ok\":true,\"cmd\":\"swipe\",\"display\":" + display + ",\"inject_ms\":" + took + "}";
             }
             if ("key".equals(cmd)) {
                 String name = str(req.get("name"));
                 int code = intOf(req.get("code"), -1);
+                int display = intOf(req.get("display"), 0);
                 if (name != null) {
                     String n = name.toLowerCase();
-                    if (n.equals("back")) { boolean ok = automation.performGlobalAction(1); return "{\"ok\":" + ok + ",\"cmd\":\"key\",\"name\":\"back\"}"; }
-                    if (n.equals("home")) { boolean ok = automation.performGlobalAction(2); return "{\"ok\":" + ok + ",\"cmd\":\"key\",\"name\":\"home\"}"; }
-                    if (n.equals("recents")) { boolean ok = automation.performGlobalAction(3); return "{\"ok\":" + ok + ",\"cmd\":\"key\",\"name\":\"recents\"}"; }
-                    if (n.equals("enter")) code = 66;
+                    if (display == 0 && n.equals("back")) { boolean ok = automation.performGlobalAction(1); return "{\"ok\":" + ok + ",\"cmd\":\"key\",\"name\":\"back\"}"; }
+                    if (display == 0 && n.equals("home")) { boolean ok = automation.performGlobalAction(2); return "{\"ok\":" + ok + ",\"cmd\":\"key\",\"name\":\"home\"}"; }
+                    if (display == 0 && n.equals("recents")) { boolean ok = automation.performGlobalAction(3); return "{\"ok\":" + ok + ",\"cmd\":\"key\",\"name\":\"recents\"}"; }
+                    if (n.equals("back")) code = 4;
+                    else if (n.equals("home")) code = 3;
+                    else if (n.equals("recents")) code = 187;
+                    else if (n.equals("enter")) code = 66;
                     else if (n.equals("tab")) code = 61;
                     else if (n.equals("delete") || n.equals("del")) code = 67;
                     else if (n.equals("escape") || n.equals("esc")) code = 111;
@@ -591,21 +867,23 @@ public class UiDaemon {
                     else return err("bad_args", "unknown key name: " + name);
                 }
                 if (code < 0) return err("bad_args", "need key name or code");
-                boolean ok = injectKeyCode(code);
+                boolean ok = injectKeyCode(code, display);
                 if (!ok) return err("inject_failed", "injectInputEvent returned false");
-                return "{\"ok\":true,\"cmd\":\"key\",\"code\":" + code + ",\"inject_ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
+                return "{\"ok\":true,\"cmd\":\"key\",\"code\":" + code + ",\"display\":" + display + ",\"inject_ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
             }
             if ("text".equals(cmd)) {
                 String text = str(req.get("text"));
                 if (text == null) text = "";
                 String ref = str(req.get("ref"));
+                int display = intOf(req.get("display"), 0);
                 AccessibilityNodeInfo target = null;
                 if (ref != null && !ref.isEmpty()) {
                     Elem e = refs.get(ref);
                     if (e == null) return err("ref_not_found", "no such ref: " + ref);
                     target = e.node;
+                    display = e.display;
                 } else {
-                    target = findFocusedEditable();
+                    target = findFocusedEditable(display);
                 }
                 boolean ok = false;
                 String method = "";
@@ -613,7 +891,7 @@ public class UiDaemon {
                 if (!ok) {
                     boolean ascii = true;
                     for (int i = 0; i < text.length(); i++) if (text.charAt(i) > 127) { ascii = false; break; }
-                    if (ascii) { ok = injectAscii(text); method = "keyevents"; }
+                    if (ascii) { ok = injectAscii(text, display); method = "keyevents"; }
                 }
                 if (!ok) return err("text_failed", "no focused editable node and non-ASCII; pass ref=@eN of an input element");
                 return "{\"ok\":true,\"cmd\":\"text\",\"method\":\"" + method + "\",\"chars\":" + text.length() + ",\"ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
@@ -621,16 +899,30 @@ public class UiDaemon {
             if ("launch".equals(cmd)) {
                 String pkg = str(req.get("package"));
                 if (pkg == null || pkg.isEmpty()) return err("bad_args", "need package");
-                String out = execShell("monkey -p " + pkg + " -c android.intent.category.LAUNCHER 1 2>&1");
-                return "{\"ok\":true,\"cmd\":\"launch\",\"package\":" + q(pkg) + ",\"ms\":" + (SystemClock.uptimeMillis() - t0) + ",\"output\":" + q(trim(out, 300)) + "}";
+                int display = intOf(req.get("display"), 0);
+                String r = launchOnDisplay(pkg, display);
+                if (r.contains("\"ok\":true")) {
+                    r = r.substring(0, r.length() - 1) + ",\"ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
+                }
+                return r;
             }
             if ("screenshot".equals(cmd)) {
                 String path = str(req.get("path"));
                 if (path == null || path.isEmpty()) path = "/data/local/tmp/andcli/shot.png";
+                int display = intOf(req.get("display"), 0);
                 long ts = SystemClock.uptimeMillis();
-                Bitmap bmp = automation.takeScreenshot();
+                Bitmap bmp = null;
+                if (display != 0) {
+                    VDisplay v = vdisplays.get(display);
+                    if (v == null) return err("not_found", "no such virtual display: " + display);
+                    long dl = SystemClock.uptimeMillis() + 1500;
+                    while (v.latest == null && SystemClock.uptimeMillis() < dl) sleep(30);
+                    if (v.latest != null) bmp = v.latest.copy(Bitmap.Config.ARGB_8888, false);
+                } else {
+                    bmp = automation.takeScreenshot();
+                }
                 long ts2 = SystemClock.uptimeMillis();
-                if (bmp == null) return err("screenshot_failed", "takeScreenshot returned null");
+                if (bmp == null) return err("screenshot_failed", "no frame available");
                 File f = new File(path);
                 if (f.getParentFile() != null) f.getParentFile().mkdirs();
                 FileOutputStream fos = new FileOutputStream(f);
@@ -664,6 +956,7 @@ public class UiDaemon {
     }
 
     static String waitCmd(Map<String, Object> req, long t0) {
+        int display = intOf(req.get("display"), 0);
         String text = str(req.get("text"));
         String gone = str(req.get("gone"));
         boolean change = boolOf(req.get("change"), false);
@@ -674,7 +967,7 @@ public class UiDaemon {
         long deadline = t0 + timeout;
         String baselineHash = null;
         if (change) {
-            TreeResult base = readTree(1, false);
+            TreeResult base = readTree(1, false, display);
             baselineHash = base.hash;
         }
         boolean met = false;
@@ -685,16 +978,16 @@ public class UiDaemon {
                 long age = lastEventAt == 0 ? 1000000 : SystemClock.uptimeMillis() - lastEventAt;
                 if (age >= quietMs) { met = true; break; }
             } else if (change) {
-                TreeResult cur = readTree(1, false);
+                TreeResult cur = readTree(1, false, display);
                 if (!cur.hash.equals(baselineHash)) {
                     long age = lastEventAt == 0 ? 1000000 : SystemClock.uptimeMillis() - lastEventAt;
                     if (age >= quietMs) { met = true; break; }
                 }
             } else if (text != null) {
-                TreeResult cur = readTree(1, true);
+                TreeResult cur = readTree(1, true, display);
                 if (containsText(cur, text)) { met = true; break; }
             } else if (gone != null) {
-                TreeResult cur = readTree(1, true);
+                TreeResult cur = readTree(1, true, display);
                 if (!containsText(cur, gone)) { met = true; break; }
             } else {
                 return err("bad_args", "wait needs one of: change, text, gone, idle");
@@ -702,7 +995,7 @@ public class UiDaemon {
             sleep(poll);
         }
         long elapsed = SystemClock.uptimeMillis() - t0;
-        return "{\"ok\":true,\"cmd\":\"wait\",\"met\":" + jbool(met) + ",\"elapsed_ms\":" + elapsed + ",\"checks\":" + checks + "}";
+        return "{\"ok\":true,\"cmd\":\"wait\",\"display\":" + display + ",\"met\":" + jbool(met) + ",\"elapsed_ms\":" + elapsed + ",\"checks\":" + checks + "}";
     }
 
     static boolean containsText(TreeResult tr, String needle) {

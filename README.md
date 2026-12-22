@@ -33,12 +33,35 @@ andcli tap <x> <y> | @eN [--hold MS]
 andcli swipe <x1> <y1> <x2> <y2> [--ms MS]
 andcli key <back|home|recents|enter|tab|delete|esc|up|down|left|right|space|paste|wakeup|sleep|CODE>
 andcli text <string> [--ref @eN]
-andcli launch <package>
-andcli wait --change | --text S | --gone S | --idle [--timeout MS] [--quiet MS]
-andcli screenshot [path]
+andcli launch <package> [--display N]
+andcli wait --change | --text S | --gone S | --idle [--timeout MS] [--quiet MS] [--display N]
+andcli screenshot [path] [--display N]
 andcli sh <cmdline>
+andcli vdisplay create [--width W] [--height H] [--dpi D]
+andcli vdisplay destroy <id>
+andcli vdisplay list
 andcli bench
 ```
+
+All screen commands accept `--display N` (or env `ANDCLI_DISPLAY`); default `0` = main screen.
+
+## Virtual display (background automation)
+
+```sh
+andcli vdisplay create --width 1080 --height 2400 --dpi 356
+# -> {"ok":true,"display":6,...}
+andcli launch com.autonavi.minimap --display 6
+andcli wait --text 充电站 --display 6 --timeout 10000
+andcli observe --display 6
+andcli tap @e22 --display 6
+andcli screenshot /sdcard/Download/vd.png --display 6
+andcli vdisplay destroy 6
+```
+
+- Created via shell helper (`DisplayManager` bound to shell context, hidden virtual-display flags, fullscreen windowing mode, local IME policy).
+- Frames are read from an `ImageReader` (throttled bitmap cache), so `screenshot --display N` works without touching the main screen.
+- App is launched with `am start --display N`; tree reads and input injection target that display only.
+- Main screen stays usable while the app runs on the virtual display.
 
 All commands print a single JSON object; exit code 1 when `ok=false`.
 

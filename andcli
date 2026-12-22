@@ -97,6 +97,13 @@ def out(obj, pretty=False):
         sys.exit(1)
 
 
+def disp(opts):
+    try:
+        return int(opts.get("display", os.environ.get("ANDCLI_DISPLAY", "0")))
+    except Exception:
+        return 0
+
+
 def parse_flags(args):
     pos, opts = [], {}
     i = 0
@@ -125,11 +132,15 @@ def main():
   swipe <x1> <y1> <x2> <y2> [--ms MS]
   key <back|home|recents|enter|tab|delete|esc|up|down|left|right|space|paste|wakeup|sleep|CODE>
   text <string> [--ref @eN]
-  launch <package>
-  wait --change | --text S | --gone S | --idle [--timeout MS] [--quiet MS]
-  screenshot [path]
+  launch <package> [--display N]
+  wait --change | --text S | --gone S | --idle [--timeout MS] [--quiet MS] [--display N]
+  screenshot [path] [--display N]
   sh <cmdline>
-  bench""")
+  vdisplay create [--width W] [--height H] [--dpi D]
+  vdisplay destroy [id] | vdisplay list
+  bench
+
+All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main screen.""")
         return
     cmd = sys.argv[1]
     pos, opts = parse_flags(sys.argv[2:])
@@ -147,8 +158,27 @@ def main():
     if not ping():
         start()
 
+    if cmd == "vdisplay":
+        if not pos:
+            out({"ok": False, "error": "usage: andcli vdisplay create|destroy|list"})
+        sub = pos[0]
+        if sub == "create":
+            req = {"cmd": "vdisplay_create"}
+            for k in ("width", "height", "dpi"):
+                if k in opts: req[k] = int(opts[k])
+            out(call(req, timeout=30), pretty)
+        elif sub == "destroy":
+            if len(pos) < 2:
+                out({"ok": False, "error": "usage: andcli vdisplay destroy <id>"})
+            out(call({"cmd": "vdisplay_destroy", "display": int(pos[1])}), pretty)
+        elif sub == "list":
+            out(call({"cmd": "vdisplay_list"}), pretty)
+        else:
+            out({"ok": False, "error": "unknown vdisplay subcommand: " + sub})
+        return
+
     if cmd == "observe":
-        req = {"cmd": "observe"}
+        req = {"cmd": "observe", "display": disp(opts)}
         if "max" in opts: req["max"] = int(opts["max"])
         if opts.get("texts"): req["texts"] = True
         out(call(req), pretty)
@@ -156,12 +186,12 @@ def main():
         if not pos:
             out({"ok": False, "error": "usage: andcli find <text>"})
         needle = pos[0].lower()
-        r = call({"cmd": "observe", "max": int(opts.get("max", 400))})
+        r = call({"cmd": "observe", "max": int(opts.get("max", 400)), "display": disp(opts)})
         if not r.get("ok"):
             out(r, pretty)
         hits = [e for e in r.get("elements", [])
                 if needle in (e.get("text", "") + " " + e.get("desc", "") + " " + e.get("id", "")).lower()]
-        out({"ok": True, "cmd": "find", "query": pos[0], "count": len(hits),
+        out({"ok": True, "cmd": "find", "query": pos[0], "count": len(hits), "display": disp(opts),
              "snapshot": r.get("snapshot"), "focus": r.get("focus"), "elements": hits,
              "timing": r.get("timing")}, pretty)
     elif cmd == "tap":
@@ -173,12 +203,14 @@ def main():
             if len(pos) < 2:
                 out({"ok": False, "error": "usage: andcli tap <x> <y>"})
             req = {"cmd": "tap", "x": int(pos[0]), "y": int(pos[1])}
+        if "display" in opts or os.environ.get("ANDCLI_DISPLAY"):
+            req["display"] = disp(opts)
         if "hold" in opts: req["hold"] = int(opts["hold"])
         out(call(req), pretty)
     elif cmd == "swipe":
         if len(pos) < 4:
             out({"ok": False, "error": "usage: andcli swipe x1 y1 x2 y2 [--ms MS]"})
-        req = {"cmd": "swipe", "x1": int(pos[0]), "y1": int(pos[1]), "x2": int(pos[2]), "y2": int(pos[3])}
+        req = {"cmd": "swipe", "x1": int(pos[0]), "y1": int(pos[1]), "x2": int(pos[2]), "y2": int(pos[3]), "display": disp(opts)}
         if "ms" in opts: req["ms"] = int(opts["ms"])
         out(call(req), pretty)
     elif cmd == "key":
@@ -186,19 +218,20 @@ def main():
             out({"ok": False, "error": "usage: andcli key <name|code>"})
         k = pos[0]
         req = {"cmd": "key", "code": int(k)} if k.isdigit() else {"cmd": "key", "name": k}
+        req["display"] = disp(opts)
         out(call(req), pretty)
     elif cmd == "text":
         if not pos:
             out({"ok": False, "error": "usage: andcli text <string> [--ref @eN]"})
-        req = {"cmd": "text", "text": " ".join(pos)}
+        req = {"cmd": "text", "text": " ".join(pos), "display": disp(opts)}
         if "ref" in opts: req["ref"] = opts["ref"]
         out(call(req), pretty)
     elif cmd == "launch":
         if not pos:
             out({"ok": False, "error": "usage: andcli launch <package>"})
-        out(call({"cmd": "launch", "package": pos[0]}, timeout=30), pretty)
+        out(call({"cmd": "launch", "package": pos[0], "display": disp(opts)}, timeout=30), pretty)
     elif cmd == "wait":
-        req = {"cmd": "wait"}
+        req = {"cmd": "wait", "display": disp(opts)}
         if "change" in opts: req["change"] = True
         if "text" in opts: req["text"] = opts["text"]
         if "gone" in opts: req["gone"] = opts["gone"]
@@ -208,12 +241,12 @@ def main():
         if "poll" in opts: req["poll"] = int(opts["poll"])
         out(call(req, timeout=float(req.get("timeout", 5000)) / 1000 + 5), pretty)
     elif cmd == "screenshot":
-        req = {"cmd": "screenshot"}
+        req = {"cmd": "screenshot", "display": disp(opts)}
         path = pos[0] if pos else SHOT
         if not path.startswith("/data/local/tmp/"):
             # daemon (uid 2000) writes to tmp; caller copies
             tmp = SHOT
-            r = call({"cmd": "screenshot", "path": tmp})
+            r = call({"cmd": "screenshot", "path": tmp, "display": disp(opts)})
             if r.get("ok"):
                 subprocess.run(["cp", tmp, path], check=False)
                 r["path"] = path
