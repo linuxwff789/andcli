@@ -95,6 +95,10 @@ andcli overlay hide
 - **Event-driven `wait`**: `--change/--text/--gone` only re-read the tree when accessibility events arrive (plus a 250–300 ms fallback), not on every 60 ms poll. `--change` now returns as soon as the app-window hash changes (pass `--quiet MS` only if you really need event silence; constant-animation pages no longer time out).
 - **Semantic hash**: tree hashes only include `TYPE_APPLICATION` windows, so status-bar clock/notifications/animations don't produce false `changed:true`.
 - **`tap --wait-change` / `tap-text <text> --wait-change`**: captures the hash before the action and polls until it changes (timeout configurable), returning `changed` and `wait_ms`; `tap-text` finds the best matching element (clickable first) and taps it in one call.
+- **Fast stability detection**:
+  - `wait --stable [--timeout 1500] [--quiet 120] [--interval 60] [--samples 2]` waits until the app-window tree hash stays unchanged for `samples` consecutive samples and relevant accessibility events (excluding SystemUI/notifications) have been quiet for `quiet` ms; if events keep flowing (video/live), it still accepts after `samples+1` unchanged samples.
+  - `tap/swipe/key/tap-text --wait-stable` first waits for the first change (up to `--change-timeout 600`), then runs stability detection; returns `changed`, `change_ms`, `stable`, `stable_ms`, `quiet_ms`, `stable_samples`.
+  - No fixed sleeps needed: typical UI pages settle in ~150–400 ms.
 - **`--verify`** on tap/swipe/key compares the tree hash before/after and returns `changed: true/false` (helps catch dropped injections while the display is non-interactive).
 - **Input guard**: before injecting, the daemon checks `isDisplayInteractive(displayId)` and fails with `display_not_interactive` instead of silently losing input.
 - **Text fallback**: `ACTION_SET_TEXT` → ASCII key events → clipboard paste (Ctrl+A / Ctrl+V).

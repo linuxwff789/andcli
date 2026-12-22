@@ -74,6 +74,14 @@ public class UiDaemon {
     static Context shellContext;
     static volatile long lastEventAt = 0L;
     static volatile long eventCount = 0L;
+    static final ConcurrentHashMap<Integer, Long> relevantEventAt = new ConcurrentHashMap<>();
+    static volatile long relevantEventSeq = 0L;
+    static final int RELEVANT_EVENT_MASK = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        | AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        | AccessibilityEvent.TYPE_VIEW_SCROLLED
+        | AccessibilityEvent.TYPE_VIEW_FOCUSED
+        | AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+        | AccessibilityEvent.TYPE_WINDOWS_CHANGED;
     static volatile boolean running = true;
     static long snapshotSeq = 0;
     static final LinkedHashMap<String, Elem> refs = new LinkedHashMap<>();
@@ -140,6 +148,7 @@ public class UiDaemon {
         long windowsMs, treeMs, serializeMs, totalMs;
         int nodeCount, elemCount;
         boolean truncated;
+        boolean hasApp;
         List<String> texts;
     }
 
@@ -197,8 +206,20 @@ public class UiDaemon {
         }
         a.setOnAccessibilityEventListener(new UiAutomation.OnAccessibilityEventListener() {
             @Override public void onAccessibilityEvent(AccessibilityEvent event) {
-                lastEventAt = SystemClock.uptimeMillis();
+                long now = SystemClock.uptimeMillis();
+                lastEventAt = now;
                 eventCount++;
+                int type = event.getEventType();
+                if ((type & RELEVANT_EVENT_MASK) != 0) {
+                    String pkg = event.getPackageName() == null ? "" : event.getPackageName().toString();
+                    if (!"com.android.systemui".equals(pkg)) {
+                        int d = 0;
+                        try { if (Build.VERSION.SDK_INT >= 33) d = event.getDisplayId(); } catch (Throwable ignored) {}
+                        if (d < 0) d = 0;
+                        relevantEventAt.put(d, now);
+                        relevantEventSeq++;
+                    }
+                }
             }
         });
         automation = a;
@@ -482,6 +503,7 @@ public class UiDaemon {
             tr.serializeMs = t3 - t2;
             tr.totalMs = t3 - t0;
             tr.nodeCount = b.nodeCount; tr.elemCount = b.elems.size(); tr.truncated = b.truncated;
+            tr.hasApp = hasApp;
             tr.texts = texts;
             tr.hash = Long.toHexString(b.hash);
             // timings appended before final }
@@ -1383,6 +1405,96 @@ public class UiDaemon {
     }
 
 
+
+    static long relevantQuietFor(int display) {
+        Long at = relevantEventAt.get(display);
+        if (at == null) return 1000000L;
+        return Math.max(0L, SystemClock.uptimeMillis() - at);
+    }
+
+    static class StableResult {
+        boolean stable;
+        boolean appWindow;
+        long ms, quietMs;
+        String hash;
+        int samples;
+    }
+
+    /** Wait until the app-window tree hash stays unchanged for [needSamples] samples and events are quiet (or extra samples pass). */
+    static StableResult awaitStable(int display, long capMs, long quietMs, long intervalMs, int needSamples, String initialHash) {
+        StableResult r = new StableResult();
+        long t0 = SystemClock.uptimeMillis();
+        long deadline = t0 + Math.max(50, capMs);
+        TreeResult initTr = readTree(1, false, display);
+        String lastHash = initialHash != null ? initialHash : initTr.hash;
+        r.appWindow = initTr.hasApp;
+        int stableSamples = 0;
+        int consecutive = 0;
+        while (SystemClock.uptimeMillis() < deadline) {
+            sleep(Math.max(20, intervalMs));
+            TreeResult cur = readTree(1, false, display);
+            String h = cur.hash;
+            r.appWindow = cur.hasApp;
+            r.samples++;
+            r.quietMs = relevantQuietFor(display);
+            if (h.equals(lastHash)) {
+                consecutive++;
+                if (r.quietMs >= quietMs || consecutive >= needSamples + 1) {
+                    stableSamples++;
+                    if (stableSamples >= Math.max(1, needSamples)) {
+                        r.stable = true;
+                        r.hash = h;
+                        r.ms = SystemClock.uptimeMillis() - t0;
+                        return r;
+                    }
+                }
+            } else {
+                stableSamples = 0;
+                consecutive = 0;
+            }
+            lastHash = h;
+        }
+        r.stable = false;
+        r.hash = lastHash;
+        r.ms = SystemClock.uptimeMillis() - t0;
+        r.quietMs = relevantQuietFor(display);
+        return r;
+    }
+
+    static String stableJsonField(boolean stable, long ms, long quietMs, int samples, boolean changed, boolean includeChanged) {
+        StringBuilder sb = new StringBuilder();
+        if (includeChanged) sb.append(",\"changed\":").append(jbool(changed));
+        sb.append(",\"stable\":").append(jbool(stable))
+          .append(",\"stable_ms\":").append(ms)
+          .append(",\"quiet_ms\":").append(quietMs)
+          .append(",\"stable_samples\":").append(samples);
+        return sb.toString();
+    }
+
+    /** Wait for first change after an action, then wait for stability. Returns JSON fragment. */
+    static String waitStableAfterAction(int display, String beforeHash, long changeTimeoutMs, long stableTimeoutMs,
+                                        long quietMs, long intervalMs, int needSamples) {
+        long t0 = SystemClock.uptimeMillis();
+        long changeDeadline = t0 + Math.max(0, changeTimeoutMs);
+        boolean changed = beforeHash == null;
+        long lastEc = relevantEventSeq;
+        while (!changed && SystemClock.uptimeMillis() < changeDeadline) {
+            if (!readTree(1, false, display).hash.equals(beforeHash)) { changed = true; break; }
+            sleep(30);
+        }
+        long changeMs = SystemClock.uptimeMillis() - t0;
+        StableResult sr = awaitStable(display, stableTimeoutMs, quietMs, intervalMs, needSamples, null);
+        StringBuilder sb = new StringBuilder();
+        sb.append(",\"changed\":").append(jbool(changed))
+          .append(",\"change_ms\":").append(changeMs)
+          .append(",\"app_window\":").append(jbool(sr.appWindow))
+          .append(",\"stable\":").append(jbool(sr.stable))
+          .append(",\"stable_ms\":").append(sr.ms)
+          .append(",\"quiet_ms\":").append(sr.quietMs)
+          .append(",\"stable_samples\":").append(sr.samples);
+        return sb.toString();
+    }
+
     /** Verify or wait for the app-window tree hash to change after an action. Returns JSON fragment like ,"changed":true,"wait_ms":123 */
     static String waitAfterAction(int display, String beforeHash, boolean verify, boolean waitChange, int timeoutMs) {
         if (!verify && !waitChange) return "";
@@ -1497,12 +1609,18 @@ public class UiDaemon {
                 if (best == null) return err("text_not_found", "no element matching: " + text);
                 int x = best.centerX(), y = best.centerY();
                 boolean waitChange = boolOf(req.get("wait_change"), false);
+                boolean waitStable = boolOf(req.get("wait_stable"), false);
                 int waitTimeout = intOf(req.get("wait_timeout"), 4000);
-                String beforeHash = waitChange ? readTree(1, false, display).hash : null;
-                long t0b = SystemClock.uptimeMillis();
+                int stableTimeout = intOf(req.get("stable_timeout"), 1500);
+                int quietMs = intOf(req.get("quiet"), 120);
+                int intervalMs = intOf(req.get("interval"), 60);
+                int needSamples = intOf(req.get("samples"), 2);
+                int changeTimeout = intOf(req.get("change_timeout"), 600);
+                String beforeHash = (waitChange || waitStable) ? readTree(1, false, display).hash : null;
                 long ms = tapAt(x, y, 0, display);
                 if (ms < 0) return err("inject_failed", "injectInputEvent returned false");
-                String vf = waitAfterAction(display, beforeHash, false, waitChange, waitTimeout);
+                String vf = waitStable ? waitStableAfterAction(display, beforeHash, changeTimeout, stableTimeout, quietMs, intervalMs, needSamples)
+                    : waitAfterAction(display, beforeHash, false, waitChange, waitTimeout);
                 return "{\"ok\":true,\"cmd\":\"tap_text\",\"text\":" + q(best.label) + ",\"ref\":" + q(best.ref)
                     + ",\"x\":" + x + ",\"y\":" + y + ",\"display\":" + display + ",\"inject_ms\":" + ms + vf + "}";
             }
@@ -1523,12 +1641,19 @@ public class UiDaemon {
                 touchDisplay(display);
                 boolean verify = boolOf(req.get("verify"), false);
                 boolean waitChange = boolOf(req.get("wait_change"), false);
+                boolean waitStable = boolOf(req.get("wait_stable"), false);
                 int waitTimeout = intOf(req.get("wait_timeout"), 4000);
-                String beforeHash = (verify || waitChange) ? readTree(1, false, display).hash : null;
+                int stableTimeout = intOf(req.get("stable_timeout"), 1500);
+                int quietMs = intOf(req.get("quiet"), 120);
+                int intervalMs = intOf(req.get("interval"), 60);
+                int needSamples = intOf(req.get("samples"), 2);
+                int changeTimeout = intOf(req.get("change_timeout"), 600);
+                String beforeHash = (verify || waitChange || waitStable) ? readTree(1, false, display).hash : null;
                 int hold = intOf(req.get("hold"), 0);
                 long ms = tapAt(x, y, hold, display);
                 if (ms < 0) return err("inject_failed", "injectInputEvent returned false");
-                String vf = waitAfterAction(display, beforeHash, verify, waitChange, waitTimeout);
+                String vf = waitStable ? waitStableAfterAction(display, beforeHash, changeTimeout, stableTimeout, quietMs, intervalMs, needSamples)
+                    : waitAfterAction(display, beforeHash, verify, waitChange, waitTimeout);
                 return "{\"ok\":true,\"cmd\":\"tap\",\"x\":" + x + ",\"y\":" + y + ",\"display\":" + display + ",\"hold_ms\":" + hold + ",\"inject_ms\":" + ms + vf + "}";
             }
             if ("swipe".equals(cmd)) {
@@ -1541,11 +1666,18 @@ public class UiDaemon {
                 touchDisplay(display);
                 boolean verify = boolOf(req.get("verify"), false);
                 boolean waitChange = boolOf(req.get("wait_change"), false);
+                boolean waitStable = boolOf(req.get("wait_stable"), false);
                 int waitTimeout = intOf(req.get("wait_timeout"), 4000);
-                String beforeHash = (verify || waitChange) ? readTree(1, false, display).hash : null;
+                int stableTimeout = intOf(req.get("stable_timeout"), 1500);
+                int quietMs = intOf(req.get("quiet"), 120);
+                int intervalMs = intOf(req.get("interval"), 60);
+                int needSamples = intOf(req.get("samples"), 2);
+                int changeTimeout = intOf(req.get("change_timeout"), 600);
+                String beforeHash = (verify || waitChange || waitStable) ? readTree(1, false, display).hash : null;
                 long took = swipeAt(x1, y1, x2, y2, ms, display);
                 if (took < 0) return err("inject_failed", "injectInputEvent returned false");
-                String vf = waitAfterAction(display, beforeHash, verify, waitChange, waitTimeout);
+                String vf = waitStable ? waitStableAfterAction(display, beforeHash, changeTimeout, stableTimeout, quietMs, intervalMs, needSamples)
+                    : waitAfterAction(display, beforeHash, verify, waitChange, waitTimeout);
                 return "{\"ok\":true,\"cmd\":\"swipe\",\"display\":" + display + ",\"inject_ms\":" + took + vf + "}";
             }
             if ("key".equals(cmd)) {
@@ -1579,11 +1711,18 @@ public class UiDaemon {
                 touchDisplay(display);
                 boolean verify = boolOf(req.get("verify"), false);
                 boolean waitChange = boolOf(req.get("wait_change"), false);
+                boolean waitStable = boolOf(req.get("wait_stable"), false);
                 int waitTimeout = intOf(req.get("wait_timeout"), 4000);
-                String beforeHash = (verify || waitChange) ? readTree(1, false, display).hash : null;
+                int stableTimeout = intOf(req.get("stable_timeout"), 1500);
+                int quietMs = intOf(req.get("quiet"), 120);
+                int intervalMs = intOf(req.get("interval"), 60);
+                int needSamples = intOf(req.get("samples"), 2);
+                int changeTimeout = intOf(req.get("change_timeout"), 600);
+                String beforeHash = (verify || waitChange || waitStable) ? readTree(1, false, display).hash : null;
                 boolean ok = injectKeyCode(code, display);
                 if (!ok) return err("inject_failed", "injectInputEvent returned false");
-                String vf = waitAfterAction(display, beforeHash, verify, waitChange, waitTimeout);
+                String vf = waitStable ? waitStableAfterAction(display, beforeHash, changeTimeout, stableTimeout, quietMs, intervalMs, needSamples)
+                    : waitAfterAction(display, beforeHash, verify, waitChange, waitTimeout);
                 return "{\"ok\":true,\"cmd\":\"key\",\"code\":" + code + ",\"display\":" + display + ",\"inject_ms\":" + (SystemClock.uptimeMillis() - t0) + vf + "}";
             }
             if ("text".equals(cmd)) {
@@ -1689,6 +1828,7 @@ public class UiDaemon {
         String gone = str(req.get("gone"));
         boolean change = boolOf(req.get("change"), false);
         boolean idle = boolOf(req.get("idle"), false);
+        boolean stable = boolOf(req.get("stable"), false);
         int timeout = intOf(req.get("timeout"), 5000);
         boolean hasQuiet = req.containsKey("quiet");
         int quietMs = intOf(req.get("quiet"), 300);
@@ -1696,11 +1836,21 @@ public class UiDaemon {
         long deadline = t0 + timeout;
         touchDisplay(display);
         String baselineHash = null;
+        if (stable) {
+            int stableQuiet = intOf(req.get("quiet"), 120);
+            int intervalMs = intOf(req.get("interval"), 60);
+            int needSamples = intOf(req.get("samples"), 2);
+            StableResult sr = awaitStable(display, timeout, stableQuiet, intervalMs, needSamples, null);
+            return "{\"ok\":true,\"cmd\":\"wait\",\"display\":" + display + ",\"app_window\":" + jbool(sr.appWindow)
+                + ",\"stable\":" + jbool(sr.stable)
+                + ",\"stable_ms\":" + sr.ms + ",\"quiet_ms\":" + sr.quietMs + ",\"stable_samples\":" + sr.samples
+                + ",\"hash\":" + q(sr.hash == null ? "" : sr.hash) + "}";
+        }
         if (change) {
             TreeResult base = readTree(1, false, display);
             baselineHash = base.hash;
         } else if (!idle && text == null && gone == null) {
-            return err("bad_args", "wait needs one of: change, text, gone, idle");
+            return err("bad_args", "wait needs one of: change, text, gone, idle, stable");
         }
         boolean met = false;
         int checks = 0;

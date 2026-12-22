@@ -141,6 +141,7 @@ public class CliMain {
                 if (flags.contains("verify")) r.put("verify", true);
                 if (flags.contains("wait-change")) r.put("wait_change", true);
                 if (opts.containsKey("wait-timeout")) r.put("wait_timeout", Integer.parseInt(opts.get("wait-timeout")));
+                addStable(r, flags, opts);
                 return r;
             case "tap-text":
                 if (pos.isEmpty()) return null;
@@ -150,6 +151,7 @@ public class CliMain {
                 if (flags.contains("exact")) r.put("exact", true);
                 if (flags.contains("wait-change")) r.put("wait_change", true);
                 if (opts.containsKey("wait-timeout")) r.put("wait_timeout", Integer.parseInt(opts.get("wait-timeout")));
+                addStable(r, flags, opts);
                 return r;
             case "swipe":
                 if (pos.size() < 4) return null;
@@ -163,6 +165,7 @@ public class CliMain {
                 if (flags.contains("verify")) r.put("verify", true);
                 if (flags.contains("wait-change")) r.put("wait_change", true);
                 if (opts.containsKey("wait-timeout")) r.put("wait_timeout", Integer.parseInt(opts.get("wait-timeout")));
+                addStable(r, flags, opts);
                 return r;
             case "key":
                 if (pos.isEmpty()) return null;
@@ -173,6 +176,7 @@ public class CliMain {
                 if (flags.contains("verify")) r.put("verify", true);
                 if (flags.contains("wait-change")) r.put("wait_change", true);
                 if (opts.containsKey("wait-timeout")) r.put("wait_timeout", Integer.parseInt(opts.get("wait-timeout")));
+                addStable(r, flags, opts);
                 return r;
             case "text":
                 r.put("cmd", "text");
@@ -200,11 +204,14 @@ public class CliMain {
                 r.put("display", intOpt(opts, "display", 0));
                 if (flags.contains("change")) r.put("change", true);
                 if (flags.contains("idle")) r.put("idle", true);
+                if (flags.contains("stable")) r.put("stable", true);
                 if (opts.containsKey("text")) r.put("text", opts.get("text"));
                 if (opts.containsKey("gone")) r.put("gone", opts.get("gone"));
                 if (opts.containsKey("timeout")) r.put("timeout", Integer.parseInt(opts.get("timeout")));
                 if (opts.containsKey("quiet")) r.put("quiet", Integer.parseInt(opts.get("quiet")));
                 if (opts.containsKey("poll")) r.put("poll", Integer.parseInt(opts.get("poll")));
+                if (opts.containsKey("interval")) r.put("interval", Integer.parseInt(opts.get("interval")));
+                if (opts.containsKey("samples")) r.put("samples", Integer.parseInt(opts.get("samples")));
                 return r;
             case "vdisplay":
                 if (pos.isEmpty()) return null;
@@ -245,6 +252,16 @@ public class CliMain {
                 return r;
             default:
                 return null;
+        }
+    }
+
+    static void addStable(JSONObject r, Set<String> flags, Map<String, String> opts) throws Exception {
+        if (flags.contains("wait-stable")) r.put("wait_stable", true);
+        for (String k : new String[]{"stable-timeout", "change-timeout"}) {
+            if (opts.containsKey(k)) r.put(k.replace('-', '_'), Integer.parseInt(opts.get(k)));
+        }
+        for (String k : new String[]{"quiet", "interval", "samples"}) {
+            if (opts.containsKey(k)) r.put(k, Integer.parseInt(opts.get(k)));
         }
     }
 
@@ -289,6 +306,7 @@ public class CliMain {
         System.out.println("andcli (APK native CLI)\n"
                 + "usage: CliMain <command> [args] [--display N] [--verify] ...\n"
                 + "commands: observe find tap tap-text swipe key text launch wait screenshot ocr\n"
+                + "  wait --stable | tap/swipe/key/tap-text --wait-stable\n"
                 + "          vdisplay create|destroy|list overlay show|hide|status keepawake\n"
                 + "          info stats sh exec '<json>' ping\n"
                 + "examples:\n"

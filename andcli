@@ -137,6 +137,16 @@ def parse_flags(args):
     return pos, opts
 
 
+def add_stable_opts(req, opts):
+    if opts.get("wait-stable"): req["wait_stable"] = True
+    if "stable-timeout" in opts: req["stable_timeout"] = int(opts["stable-timeout"])
+    if "change-timeout" in opts: req["change_timeout"] = int(opts["change-timeout"])
+    if "quiet" in opts: req["quiet"] = int(opts["quiet"])
+    if "interval" in opts: req["interval"] = int(opts["interval"])
+    if "samples" in opts: req["samples"] = int(opts["samples"])
+    return req
+
+
 def main():
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
         print(__doc__)
@@ -144,13 +154,13 @@ def main():
   start | stop | status | info
   observe [--max N] [--texts] [--pretty]
   find <text> [--max N]
-  tap <x> <y> | tap @eN [--hold MS] [--verify] [--wait-change] [--wait-timeout MS]
-  tap-text <text> [--display N] [--exact] [--wait-change] [--wait-timeout MS]
-  swipe <x1> <y1> <x2> <y2> [--ms MS] [--verify] [--wait-change]
+  tap <x> <y> | tap @eN [--hold MS] [--verify] [--wait-change] [--wait-stable]
+  tap-text <text> [--display N] [--exact] [--wait-change] [--wait-stable]
+  swipe <x1> <y1> <x2> <y2> [--ms MS] [--verify] [--wait-change] [--wait-stable]
   key <back|home|recents|enter|tab|delete|esc|up|down|left|right|space|paste|wakeup|sleep|CODE>
   text <string> [--ref @eN]
   launch <package> [--display N]
-  wait --change | --text S | --gone S | --idle [--timeout MS] [--quiet MS] [--display N]
+  wait --change | --text S | --gone S | --idle | --stable [--timeout MS] [--quiet MS] [--samples N] [--interval MS] [--display N]
   screenshot [path] [--display N]
   sh <cmdline>
   vdisplay create [--width W] [--height H] [--dpi D]
@@ -268,6 +278,7 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
         if opts.get("verify"): req["verify"] = True
         if opts.get("wait-change"): req["wait_change"] = True
         if "wait-timeout" in opts: req["wait_timeout"] = int(opts["wait-timeout"])
+        add_stable_opts(req, opts)
         out(call(req), pretty)
     elif cmd == "tap-text":
         if not pos:
@@ -276,6 +287,7 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
         if opts.get("exact"): req["exact"] = True
         if opts.get("wait-change"): req["wait_change"] = True
         if "wait-timeout" in opts: req["wait_timeout"] = int(opts["wait-timeout"])
+        add_stable_opts(req, opts)
         out(call(req), pretty)
     elif cmd == "swipe":
         if len(pos) < 4:
@@ -285,6 +297,7 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
         if opts.get("verify"): req["verify"] = True
         if opts.get("wait-change"): req["wait_change"] = True
         if "wait-timeout" in opts: req["wait_timeout"] = int(opts["wait-timeout"])
+        add_stable_opts(req, opts)
         out(call(req), pretty)
     elif cmd == "key":
         if not pos:
@@ -295,6 +308,7 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
         if opts.get("verify"): req["verify"] = True
         if opts.get("wait-change"): req["wait_change"] = True
         if "wait-timeout" in opts: req["wait_timeout"] = int(opts["wait-timeout"])
+        add_stable_opts(req, opts)
         out(call(req), pretty)
     elif cmd == "text":
         if not pos:
@@ -309,12 +323,15 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
     elif cmd == "wait":
         req = {"cmd": "wait", "display": disp(opts)}
         if "change" in opts: req["change"] = True
+        if "stable" in opts: req["stable"] = True
         if "text" in opts: req["text"] = opts["text"]
         if "gone" in opts: req["gone"] = opts["gone"]
         if "idle" in opts: req["idle"] = True
         if "timeout" in opts: req["timeout"] = int(opts["timeout"])
         if "quiet" in opts: req["quiet"] = int(opts["quiet"])
         if "poll" in opts: req["poll"] = int(opts["poll"])
+        if "samples" in opts: req["samples"] = int(opts["samples"])
+        if "interval" in opts: req["interval"] = int(opts["interval"])
         out(call(req, timeout=float(req.get("timeout", 5000)) / 1000 + 5), pretty)
     elif cmd == "screenshot":
         req = {"cmd": "screenshot", "display": disp(opts)}
