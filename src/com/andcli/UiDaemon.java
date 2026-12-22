@@ -87,9 +87,14 @@ public class UiDaemon {
         volatile long lastFrameAt = 0;
         volatile int frameCount = 0;
         volatile Bitmap latest;
+        int[] pixelBuf;
+        byte[] rowBuf;
         long lastConvertAt = 0;
+        volatile long lastUsedAt = 0;
+        long idleTimeoutMs = 0;
     }
-    static final LinkedHashMap<Integer, VDisplay> vdisplays = new LinkedHashMap<>();
+    static final int MAX_VDISPLAYS = 8;
+    static final ConcurrentHashMap<Integer, VDisplay> vdisplays = new ConcurrentHashMap<>();
     static DisplayManager displayManager;
     static HandlerThread frameThread;
     static android.os.Handler frameHandler;
@@ -97,6 +102,7 @@ public class UiDaemon {
     static java.lang.reflect.Method userActivityMethod;
     static java.lang.reflect.Method wakeDisplayMethod;
     static java.lang.reflect.Method isInteractiveMethod;
+    static java.lang.reflect.Method isDisplayInteractiveMethod;
     static ScheduledExecutorService awakeExec;
     static android.os.PowerManager.WakeLock keepLock;
     static String keepAwakeMode = "auto";
@@ -114,6 +120,9 @@ public class UiDaemon {
     static volatile boolean overlayShown = false;
     static volatile int overlayTicks = 0;
     static volatile boolean overlayHasFrame = false;
+    static Bitmap overlayThumb;
+    static Canvas overlayThumbCanvas;
+    static final Paint overlayThumbPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
 
     static class Elem {
         String ref, role, label, desc, rid, cls, hint;
@@ -688,6 +697,9 @@ public class UiDaemon {
                     wakeDisplayMethod = m;
                 } else if (n.equals("isInteractive") && m.getParameterTypes().length == 0) {
                     isInteractiveMethod = m;
+                } else if (n.equals("isDisplayInteractive") && m.getParameterTypes().length == 1
+                        && m.getParameterTypes()[0] == int.class) {
+                    isDisplayInteractiveMethod = m;
                 }
             }
         } catch (Throwable t) { /* keep-awake unavailable */ }
@@ -732,12 +744,30 @@ public class UiDaemon {
             @Override public void run() {
                 try {
                     if (!vdisplays.containsKey(displayId)) return;
-                    if (!mainInteractive()) wakeDisplayGroup(displayId);
+                    if (!displayInteractive(displayId)) wakeDisplayGroup(displayId);
                     pokeDisplay(displayId);
                 } catch (Throwable ignored) {}
             }
         }, 0, 4000, TimeUnit.MILLISECONDS);
         awakeTasks.put(displayId, f);
+        ensureIdleReaper();
+    }
+
+    static volatile ScheduledFuture<?> idleReaperTask;
+    static void ensureIdleReaper() {
+        if (idleReaperTask != null || awakeExec == null) return;
+        idleReaperTask = awakeExec.scheduleAtFixedRate(new Runnable() {
+            @Override public void run() {
+                try {
+                    long now = SystemClock.uptimeMillis();
+                    for (VDisplay v : vdisplays.values()) {
+                        if (v.idleTimeoutMs > 0 && v.lastUsedAt > 0 && now - v.lastUsedAt > v.idleTimeoutMs) {
+                            destroyVDisplay(v.id);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }, 10, 10, TimeUnit.SECONDS);
     }
 
     static void stopDisplayAwake(int displayId) {
@@ -746,19 +776,39 @@ public class UiDaemon {
         displayWokeAt.remove(displayId);
     }
 
-    /** Call before injecting input / launching onto a virtual display when the main screen may be off or locked. */
-    static void beforeDisplayUse(int displayId) {
-        if (displayId <= 0 || !vdisplays.containsKey(displayId)) return;
-        if (mainInteractive()) { displayWokeAt.remove(displayId); return; }
+    static boolean displayInteractive(int displayId) {
+        try {
+            if (powerService != null && isDisplayInteractiveMethod != null) {
+                Object r = isDisplayInteractiveMethod.invoke(powerService, displayId);
+                if (r instanceof Boolean) return (Boolean) r;
+            }
+        } catch (Throwable ignored) {}
+        return mainInteractive();
+    }
+
+    /** Call before injecting input / launching onto a virtual display. Returns false if the display is still not interactive. */
+    static boolean beforeDisplayUse(int displayId) {
+        if (displayId <= 0 || !vdisplays.containsKey(displayId)) return true;
+        if (displayInteractive(displayId)) { displayWokeAt.remove(displayId); return true; }
         Long at = displayWokeAt.get(displayId);
         if (at == null) {
             if (wakeDisplayGroup(displayId)) {
                 displayWokeAt.put(displayId, SystemClock.uptimeMillis());
                 at = displayWokeAt.get(displayId);
-            } else return;
+            }
         }
-        long left = at + 500 - SystemClock.uptimeMillis();
-        if (left > 0) sleep(left);
+        long deadline = SystemClock.uptimeMillis() + 500;
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (displayInteractive(displayId)) return true;
+            sleep(50);
+        }
+        return displayInteractive(displayId);
+    }
+
+    static void touchDisplay(int displayId) {
+        if (displayId <= 0) return;
+        VDisplay v = vdisplays.get(displayId);
+        if (v != null) v.lastUsedAt = SystemClock.uptimeMillis();
     }
 
     static String powerInfo() {
@@ -827,32 +877,40 @@ public class UiDaemon {
         } catch (Throwable ignored) {}
     }
 
-    static Bitmap imageToBitmap(Image image) {
+    /** Fill v.latest in place (reusing Bitmap + int[] buffers). Caller holds synchronized(v). */
+    static void fillBitmap(Image image, VDisplay v) {
         int w = image.getWidth(), h = image.getHeight();
         Image.Plane plane = image.getPlanes()[0];
         java.nio.ByteBuffer buf = plane.getBuffer();
         int rowStride = plane.getRowStride();
         int pixelStride = plane.getPixelStride();
-        int[] pixels = new int[w * h];
-        byte[] row = new byte[rowStride];
+        if (v.latest == null || v.latest.isRecycled() || v.latest.getWidth() != w || v.latest.getHeight() != h) {
+            if (v.latest != null && !v.latest.isRecycled()) v.latest.recycle();
+            v.latest = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            v.pixelBuf = new int[w * h];
+        }
+        if (v.rowBuf == null || v.rowBuf.length < rowStride) v.rowBuf = new byte[rowStride];
+        int[] pixels = v.pixelBuf;
+        byte[] row = v.rowBuf;
         for (int y = 0; y < h; y++) {
             buf.position(y * rowStride);
             int n = Math.min(rowStride, buf.remaining());
             buf.get(row, 0, n);
-            int off = 0;
+            int off = 0, base = y * w;
             for (int x = 0; x < w; x++) {
                 int r = row[off] & 0xff, g = row[off + 1] & 0xff, b = row[off + 2] & 0xff, a = row[off + 3] & 0xff;
-                pixels[y * w + x] = (a << 24) | (r << 16) | (g << 8) | b;
+                pixels[base + x] = (a << 24) | (r << 16) | (g << 8) | b;
                 off += pixelStride;
             }
         }
-        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        bmp.setPixels(pixels, 0, w, 0, 0, w, h);
-        return bmp;
+        v.latest.setPixels(pixels, 0, w, 0, 0, w, h);
     }
 
-    static String createVDisplay(int w, int h, int dpi) {
+    static String createVDisplay(int w, int h, int dpi, long idleTimeoutMs) {
         long t0 = SystemClock.uptimeMillis();
+        if (vdisplays.size() >= MAX_VDISPLAYS) {
+            return err("too_many_displays", "limit " + MAX_VDISPLAYS + " virtual displays; destroy one first");
+        }
         DisplayManager manager = dm();
         if (manager == null) return err("no_display_manager", "cannot get DisplayManager from shell context");
         ImageReader reader = null;
@@ -877,6 +935,8 @@ public class UiDaemon {
         int id = vd.getDisplay().getDisplayId();
         final VDisplay v = new VDisplay();
         v.id = id; v.width = w; v.height = h; v.dpi = dpi; v.vd = vd; v.reader = reader; v.surface = surface;
+        v.idleTimeoutMs = Math.max(0, idleTimeoutMs);
+        v.lastUsedAt = SystemClock.uptimeMillis();
         if (frameThread == null) {
             frameThread = new HandlerThread("andcli-frames");
             frameThread.start();
@@ -886,17 +946,17 @@ public class UiDaemon {
             @Override public void onImageAvailable(ImageReader r) {
                 v.frameCount++;
                 v.lastFrameAt = SystemClock.uptimeMillis();
-                long now = SystemClock.uptimeMillis();
+                long now = v.lastFrameAt;
                 Image img = null;
                 try {
                     img = r.acquireLatestImage();
-                    if (img != null && now - v.lastConvertAt >= 150) {
-                        v.lastConvertAt = now;
-                        Bitmap bmp = imageToBitmap(img);
-                        synchronized (v) {
-                            Bitmap old = v.latest;
-                            v.latest = bmp;
-                            if (old != null && !old.isRecycled()) old.recycle();
+                    if (img != null) {
+                        long interval = (overlayShown && overlayDisplay == v.id) ? 200 : 800;
+                        if (now - v.lastConvertAt >= interval) {
+                            synchronized (v) {
+                                fillBitmap(img, v);
+                                v.lastConvertAt = now;
+                            }
                         }
                     }
                 } catch (Throwable ignored) {
@@ -912,6 +972,7 @@ public class UiDaemon {
         updateKeepLock();
         return "{\"ok\":true,\"cmd\":\"vdisplay_create\",\"display\":" + id
             + ",\"width\":" + w + ",\"height\":" + h + ",\"dpi\":" + dpi
+            + ",\"idle_timeout_ms\":" + v.idleTimeoutMs
             + ",\"ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
     }
 
@@ -928,20 +989,34 @@ public class UiDaemon {
     }
 
     static String listVDisplays() {
-        StringBuilder sb = new StringBuilder("{\"ok\":true,\"cmd\":\"vdisplay_list\",\"displays\":[");
+        StringBuilder sb = new StringBuilder("{\"ok\":true,\"cmd\":\"vdisplay_list\",\"max\":").append(MAX_VDISPLAYS).append(",\"displays\":[");
+        List<VDisplay> all = new ArrayList<>(vdisplays.values());
+        all.sort((a, b) -> Integer.compare(a.id, b.id));
         boolean first = true;
-        for (VDisplay v : vdisplays.values()) {
+        long now = SystemClock.uptimeMillis();
+        for (VDisplay v : all) {
             if (!first) sb.append(",");
             first = false;
             sb.append("{\"display\":").append(v.id)
               .append(",\"width\":").append(v.width).append(",\"height\":").append(v.height)
               .append(",\"dpi\":").append(v.dpi)
               .append(",\"frames\":").append(v.frameCount)
-              .append(",\"last_frame_age_ms\":").append(v.lastFrameAt == 0 ? -1 : SystemClock.uptimeMillis() - v.lastFrameAt)
+              .append(",\"last_frame_age_ms\":").append(v.lastFrameAt == 0 ? -1 : now - v.lastFrameAt)
+              .append(",\"idle_ms\":").append(v.lastUsedAt == 0 ? -1 : now - v.lastUsedAt)
+              .append(",\"idle_timeout_ms\":").append(v.idleTimeoutMs)
               .append("}");
         }
         sb.append("]}");
         return sb.toString();
+    }
+
+    static String destroyAllVDisplays() {
+        int n = 0;
+        for (Integer id : new ArrayList<>(vdisplays.keySet())) {
+            destroyVDisplay(id);
+            n++;
+        }
+        return "{\"ok\":true,\"cmd\":\"vdisplay_destroy_all\",\"destroyed\":" + n + "}";
     }
 
     static String launchOnDisplay(String pkg, int displayId) {
@@ -950,7 +1025,7 @@ public class UiDaemon {
             return "{\"ok\":true,\"cmd\":\"launch\",\"package\":" + q(pkg) + ",\"display\":0,\"output\":" + q(trim(out, 300)) + "}";
         }
         if (!vdisplays.containsKey(displayId)) return err("not_found", "no such virtual display: " + displayId);
-        beforeDisplayUse(displayId);
+        if (!beforeDisplayUse(displayId)) return err("display_not_interactive", "display " + displayId + " is not interactive");
         String resolved = execShell("cmd package resolve-activity --brief " + pkg + " 2>&1");
         String comp = "";
         for (String line : resolved.split("\n")) {
@@ -1096,6 +1171,11 @@ public class UiDaemon {
         overlayDisplay = -1;
         overlayTicks = 0;
         overlayHasFrame = false;
+        if (overlayThumb != null) {
+            if (!overlayThumb.isRecycled()) overlayThumb.recycle();
+            overlayThumb = null;
+            overlayThumbCanvas = null;
+        }
     }
 
     static String showOverlay(int displayId, int x, int y, int width, int height) {
@@ -1104,6 +1184,7 @@ public class UiDaemon {
         if (width <= 0) width = 270;
         if (height <= 0) height = Math.max(1, width * v.height / v.width);
         final int fw = width, fh = height, fx = x, fy = y;
+        touchDisplay(displayId);
         final WindowManager wm = overlayWm();
         if (wm == null) return err("no_window_manager", "cannot get WindowManager");
         try {
@@ -1131,16 +1212,35 @@ public class UiDaemon {
 
                     final VDisplay vd = vdisplays.get(displayId);
                     final int tw = fw, th = fh;
+                    overlayTicks = 0;
+                    overlayHasFrame = false;
+                    overlayThumb = null;
+                    overlayThumbCanvas = null;
                     overlayTick = new Runnable() {
                         @Override public void run() {
                             if (!overlayShown || !(overlayView instanceof OverlayView) || vd == null) return;
                             try {
-                                Bitmap src = null;
-                                synchronized (vd) { src = vd.latest; }
-                                if (src != null && !src.isRecycled()) {
-                                    Bitmap thumb = Bitmap.createScaledBitmap(src, Math.max(1, tw), Math.max(1, th), true);
-                                    ((OverlayView) overlayView).setFrame(thumb);
-                                    overlayHasFrame = true;
+                                synchronized (vd) {
+                                    Bitmap src = vd.latest;
+                                    if (src != null && !src.isRecycled()) {
+                                        if (overlayThumb == null || overlayThumb.isRecycled()
+                                                || overlayThumb.getWidth() != tw || overlayThumb.getHeight() != th) {
+                                            if (overlayThumb != null && !overlayThumb.isRecycled()) overlayThumb.recycle();
+                                            overlayThumb = Bitmap.createBitmap(Math.max(1, tw), Math.max(1, th), Bitmap.Config.ARGB_8888);
+                                            overlayThumbCanvas = new Canvas(overlayThumb);
+                                        }
+                                        if (overlayThumbCanvas != null) {
+                                            float scale = Math.min((float) tw / src.getWidth(), (float) th / src.getHeight());
+                                            float dw = src.getWidth() * scale, dh = src.getHeight() * scale;
+                                            float left = (tw - dw) / 2f, top = (th - dh) / 2f;
+                                            Rect srect = new Rect(0, 0, src.getWidth(), src.getHeight());
+                                            RectF drect = new RectF(left, top, left + dw, top + dh);
+                                            overlayThumbCanvas.drawColor(0xFF000000);
+                                            overlayThumbCanvas.drawBitmap(src, srect, drect, overlayThumbPaint);
+                                            ((OverlayView) overlayView).setFrame(overlayThumb);
+                                            overlayHasFrame = true;
+                                        }
+                                    }
                                 }
                                 overlayTicks++;
                             } catch (Throwable ignored) {}
@@ -1184,6 +1284,35 @@ public class UiDaemon {
             + ",\"ticks\":" + overlayTicks + pos + "}";
     }
 
+
+    static boolean injectKeyWithMeta(int code, int meta, int displayId) {
+        long t = SystemClock.uptimeMillis();
+        KeyEvent d = new KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0, meta);
+        boolean ok = inject(d, displayId, 2);
+        KeyEvent u = new KeyEvent(t, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0, meta);
+        ok = inject(u, displayId, 2) && ok;
+        return ok;
+    }
+
+    static boolean pasteText(String text, int displayId) {
+        try {
+            if (shellContext == null) shellContext = makeShellContext(Looper.getMainLooper());
+            android.content.ClipboardManager cm = (android.content.ClipboardManager) shellContext.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null) return false;
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("andcli", text));
+            sleep(120);
+            injectKeyWithMeta(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON, displayId);
+            sleep(80);
+            injectKeyWithMeta(KeyEvent.KEYCODE_V, KeyEvent.META_CTRL_ON, displayId);
+            return true;
+        } catch (Throwable t) { return false; }
+    }
+
+    static long longOf(Object o, long def) {
+        if (o == null) return def;
+        try { return o instanceof Number ? ((Number) o).longValue() : Long.parseLong(o.toString()); } catch (Throwable t) { return def; }
+    }
+
     // ---------- command dispatch ----------
     static String handle(Map<String, Object> req) {
         String cmd = str(req.get("cmd"));
@@ -1205,13 +1334,19 @@ public class UiDaemon {
                 int max = intOf(req.get("max"), 250);
                 boolean texts = boolOf(req.get("texts"), false);
                 int display = intOf(req.get("display"), 0);
+                touchDisplay(display);
                 return readTree(max, texts, display).json;
             }
             if ("vdisplay_create".equals(cmd)) {
-                return createVDisplay(intOf(req.get("width"), 1080), intOf(req.get("height"), 2400), intOf(req.get("dpi"), 356));
+                return createVDisplay(intOf(req.get("width"), 1080), intOf(req.get("height"), 2400), intOf(req.get("dpi"), 356),
+                    longOf(req.get("idle_timeout"), 0));
             }
             if ("vdisplay_destroy".equals(cmd)) {
+                if (boolOf(req.get("all"), false)) return destroyAllVDisplays();
                 return destroyVDisplay(intOf(req.get("display"), -1));
+            }
+            if ("vdisplay_destroy_all".equals(cmd)) {
+                return destroyAllVDisplays();
             }
             if ("vdisplay_list".equals(cmd)) {
                 return listVDisplays();
@@ -1245,11 +1380,20 @@ public class UiDaemon {
                     if (x < 0 || y < 0) return err("bad_args", "need x,y or ref");
                 }
                 if (display < 0) display = 0;
-                beforeDisplayUse(display);
+                if (!beforeDisplayUse(display)) return err("display_not_interactive", "display " + display + " is not interactive");
+                touchDisplay(display);
+                boolean verify = boolOf(req.get("verify"), false);
+                String beforeHash = verify ? readTree(1, false, display).hash : null;
                 int hold = intOf(req.get("hold"), 0);
                 long ms = tapAt(x, y, hold, display);
                 if (ms < 0) return err("inject_failed", "injectInputEvent returned false");
-                return "{\"ok\":true,\"cmd\":\"tap\",\"x\":" + x + ",\"y\":" + y + ",\"display\":" + display + ",\"hold_ms\":" + hold + ",\"inject_ms\":" + ms + "}";
+                String vf = "";
+                if (verify) {
+                    sleep(150);
+                    boolean changed = !readTree(1, false, display).hash.equals(beforeHash);
+                    vf = ",\"changed\":" + jbool(changed);
+                }
+                return "{\"ok\":true,\"cmd\":\"tap\",\"x\":" + x + ",\"y\":" + y + ",\"display\":" + display + ",\"hold_ms\":" + hold + ",\"inject_ms\":" + ms + vf + "}";
             }
             if ("swipe".equals(cmd)) {
                 int x1 = intOf(req.get("x1"), -1), y1 = intOf(req.get("y1"), -1);
@@ -1257,10 +1401,19 @@ public class UiDaemon {
                 int ms = intOf(req.get("ms"), 300);
                 if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) return err("bad_args", "need x1,y1,x2,y2");
                 int display = intOf(req.get("display"), 0);
-                beforeDisplayUse(display);
+                if (!beforeDisplayUse(display)) return err("display_not_interactive", "display " + display + " is not interactive");
+                touchDisplay(display);
+                boolean verify = boolOf(req.get("verify"), false);
+                String beforeHash = verify ? readTree(1, false, display).hash : null;
                 long took = swipeAt(x1, y1, x2, y2, ms, display);
                 if (took < 0) return err("inject_failed", "injectInputEvent returned false");
-                return "{\"ok\":true,\"cmd\":\"swipe\",\"display\":" + display + ",\"inject_ms\":" + took + "}";
+                String vf = "";
+                if (verify) {
+                    sleep(150);
+                    boolean changed = !readTree(1, false, display).hash.equals(beforeHash);
+                    vf = ",\"changed\":" + jbool(changed);
+                }
+                return "{\"ok\":true,\"cmd\":\"swipe\",\"display\":" + display + ",\"inject_ms\":" + took + vf + "}";
             }
             if ("key".equals(cmd)) {
                 String name = str(req.get("name"));
@@ -1289,10 +1442,19 @@ public class UiDaemon {
                     else return err("bad_args", "unknown key name: " + name);
                 }
                 if (code < 0) return err("bad_args", "need key name or code");
-                beforeDisplayUse(display);
+                if (!beforeDisplayUse(display)) return err("display_not_interactive", "display " + display + " is not interactive");
+                touchDisplay(display);
+                boolean verify = boolOf(req.get("verify"), false);
+                String beforeHash = verify ? readTree(1, false, display).hash : null;
                 boolean ok = injectKeyCode(code, display);
                 if (!ok) return err("inject_failed", "injectInputEvent returned false");
-                return "{\"ok\":true,\"cmd\":\"key\",\"code\":" + code + ",\"display\":" + display + ",\"inject_ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
+                String vf = "";
+                if (verify) {
+                    sleep(150);
+                    boolean changed = !readTree(1, false, display).hash.equals(beforeHash);
+                    vf = ",\"changed\":" + jbool(changed);
+                }
+                return "{\"ok\":true,\"cmd\":\"key\",\"code\":" + code + ",\"display\":" + display + ",\"inject_ms\":" + (SystemClock.uptimeMillis() - t0) + vf + "}";
             }
             if ("text".equals(cmd)) {
                 String text = str(req.get("text"));
@@ -1310,19 +1472,22 @@ public class UiDaemon {
                 }
                 boolean ok = false;
                 String method = "";
+                touchDisplay(display);
                 if (target != null) { ok = setText(target, text); method = "ACTION_SET_TEXT"; }
                 if (!ok) {
                     boolean ascii = true;
                     for (int i = 0; i < text.length(); i++) if (text.charAt(i) > 127) { ascii = false; break; }
                     if (ascii) { ok = injectAscii(text, display); method = "keyevents"; }
                 }
-                if (!ok) return err("text_failed", "no focused editable node and non-ASCII; pass ref=@eN of an input element");
+                if (!ok) { ok = pasteText(text, display); method = "clipboard_paste"; }
+                if (!ok) return err("text_failed", "no focused editable node; pass ref=@eN of an input element");
                 return "{\"ok\":true,\"cmd\":\"text\",\"method\":\"" + method + "\",\"chars\":" + text.length() + ",\"ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
             }
             if ("launch".equals(cmd)) {
                 String pkg = str(req.get("package"));
                 if (pkg == null || pkg.isEmpty()) return err("bad_args", "need package");
                 int display = intOf(req.get("display"), 0);
+                touchDisplay(display);
                 String r = launchOnDisplay(pkg, display);
                 if (r.contains("\"ok\":true")) {
                     r = r.substring(0, r.length() - 1) + ",\"ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
@@ -1333,6 +1498,7 @@ public class UiDaemon {
                 String path = str(req.get("path"));
                 if (path == null || path.isEmpty()) path = "/data/local/tmp/andcli/shot.png";
                 int display = intOf(req.get("display"), 0);
+                touchDisplay(display);
                 long ts = SystemClock.uptimeMillis();
                 Bitmap bmp = null;
                 if (display != 0) {
@@ -1371,6 +1537,10 @@ public class UiDaemon {
                 return "{\"ok\":true,\"cmd\":\"sh\",\"output\":" + q(trim(out, 8000)) + ",\"ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
             }
             if ("stop".equals(cmd)) {
+                destroyAllVDisplays();
+                hideOverlayQuiet();
+                keepAwakeMode = "off";
+                updateKeepLock();
                 running = false;
                 return "{\"ok\":true,\"cmd\":\"stop\"}";
             }
@@ -1388,34 +1558,49 @@ public class UiDaemon {
         boolean idle = boolOf(req.get("idle"), false);
         int timeout = intOf(req.get("timeout"), 5000);
         int quietMs = intOf(req.get("quiet"), 300);
-        int poll = intOf(req.get("poll"), 60);
+        int poll = intOf(req.get("poll"), 40);
         long deadline = t0 + timeout;
+        touchDisplay(display);
         String baselineHash = null;
         if (change) {
             TreeResult base = readTree(1, false, display);
             baselineHash = base.hash;
+        } else if (!idle && text == null && gone == null) {
+            return err("bad_args", "wait needs one of: change, text, gone, idle");
         }
         boolean met = false;
         int checks = 0;
+        long lastEc = eventCount;
+        long lastCheck = SystemClock.uptimeMillis();
+        boolean firstCheck = true;
         while (SystemClock.uptimeMillis() < deadline) {
-            checks++;
+            long now = SystemClock.uptimeMillis();
             if (idle) {
-                long age = lastEventAt == 0 ? 1000000 : SystemClock.uptimeMillis() - lastEventAt;
+                checks++;
+                long age = lastEventAt == 0 ? 1000000 : now - lastEventAt;
                 if (age >= quietMs) { met = true; break; }
-            } else if (change) {
-                TreeResult cur = readTree(1, false, display);
-                if (!cur.hash.equals(baselineHash)) {
-                    long age = lastEventAt == 0 ? 1000000 : SystemClock.uptimeMillis() - lastEventAt;
-                    if (age >= quietMs) { met = true; break; }
-                }
-            } else if (text != null) {
-                TreeResult cur = readTree(1, true, display);
-                if (containsText(cur, text)) { met = true; break; }
-            } else if (gone != null) {
-                TreeResult cur = readTree(1, true, display);
-                if (!containsText(cur, gone)) { met = true; break; }
             } else {
-                return err("bad_args", "wait needs one of: change, text, gone, idle");
+                boolean eventDue = eventCount != lastEc;
+                long period = change ? 250 : 300;
+                boolean periodicDue = now - lastCheck >= period;
+                boolean throttleOk = now - lastCheck >= 60 || firstCheck;
+                if ((eventDue || periodicDue) && throttleOk) {
+                    lastEc = eventCount;
+                    lastCheck = now;
+                    firstCheck = false;
+                    checks++;
+                    TreeResult cur = readTree(1, text != null || gone != null, display);
+                    if (change) {
+                        if (!cur.hash.equals(baselineHash)) {
+                            long age = lastEventAt == 0 ? 1000000 : now - lastEventAt;
+                            if (age >= quietMs) { met = true; break; }
+                        }
+                    } else if (text != null) {
+                        if (containsText(cur, text)) { met = true; break; }
+                    } else if (gone != null) {
+                        if (!containsText(cur, gone)) { met = true; break; }
+                    }
+                }
             }
             sleep(poll);
         }
@@ -1523,6 +1708,11 @@ public class UiDaemon {
     }
 
     public static void main(String[] args) throws Exception {
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override public void uncaughtException(Thread t, Throwable e) {
+                try { System.err.println("andcli crash in thread " + t.getName() + ": " + e); e.printStackTrace(System.err); } catch (Throwable ignored) {}
+            }
+        });
         setupAutomation();
         ServerSocket ss = new ServerSocket(PORT, 16, InetAddress.getByName("127.0.0.1"));
         ss.setReuseAddress(true);

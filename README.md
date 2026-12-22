@@ -29,9 +29,9 @@ andcli observe
 andcli start | stop | status | info
 andcli observe [--max N] [--texts] [--pretty]
 andcli find <text> [--max N]
-andcli tap <x> <y> | @eN [--hold MS]
-andcli swipe <x1> <y1> <x2> <y2> [--ms MS]
-andcli key <back|home|recents|enter|tab|delete|esc|up|down|left|right|space|paste|wakeup|sleep|CODE>
+andcli tap <x> <y> | @eN [--hold MS] [--verify]
+andcli swipe <x1> <y1> <x2> <y2> [--ms MS] [--verify]
+andcli key <back|home|recents|enter|tab|delete|esc|up|down|left|right|space|paste|wakeup|sleep|CODE> [--verify]
 andcli text <string> [--ref @eN]
 andcli launch <package> [--display N]
 andcli wait --change | --text S | --gone S | --idle [--timeout MS] [--quiet MS] [--display N]
@@ -44,6 +44,7 @@ andcli overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
 andcli overlay hide
 andcli overlay status
 andcli keepawake on | off | auto | status
+andcli stats
 andcli bench
 ```
 
@@ -82,6 +83,20 @@ andcli overlay hide
 - Top-right `×` closes the overlay; dragging moves it.
 - `overlay show` without `--display` uses the most recently created virtual display.
 - `overlay hide` removes the window; `overlay status` reports `shown`, `display`, `has_frame`, `ticks`, position and size.
+
+## Resource limits and optimizations
+
+- **Frame buffers are reused**: `ImageReader` frames are converted into a single preallocated `Bitmap` + `int[]` buffer (no per-frame allocation); conversion is throttled to 200 ms while the overlay is visible and 800 ms otherwise.
+- **Overlay thumbnails are reused**: one thumbnail `Bitmap` + `Canvas` per overlay (no per-tick `createScaledBitmap`).
+- **Virtual display cap**: max 8 (`too_many_displays` beyond that).
+- **Idle timeout**: `vdisplay create --idle-timeout MS` auto-destroys the display when unused (observe/tap/swipe/key/text/launch/screenshot/overlay touch it); reaper runs every 10 s.
+- **`vdisplay destroy --all`** destroys all displays and releases the keep-awake lock.
+- **Event-driven `wait`**: `--change/--text/--gone` only re-read the tree when accessibility events arrive (plus a 250–300 ms fallback), not on every 60 ms poll.
+- **`--verify`** on tap/swipe/key compares the tree hash before/after and returns `changed: true/false` (helps catch dropped injections while the display is non-interactive).
+- **Input guard**: before injecting, the daemon checks `isDisplayInteractive(displayId)` and fails with `display_not_interactive` instead of silently losing input.
+- **Text fallback**: `ACTION_SET_TEXT` → ASCII key events → clipboard paste (Ctrl+A / Ctrl+V).
+- **`stats`** shows daemon memory, keepawake, overlay and virtual displays.
+- Crash handler logs uncaught exceptions to `daemon.log`; `stop` cleans up displays/overlay/keep-awake.
 
 ## Lock screen / screen off behavior
 

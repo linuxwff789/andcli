@@ -141,6 +141,7 @@ def main():
   overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
   overlay hide | overlay status
   keepawake on | off | auto | status
+  stats
   bench
 
 All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main screen.""")
@@ -169,11 +170,15 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
             req = {"cmd": "vdisplay_create"}
             for k in ("width", "height", "dpi"):
                 if k in opts: req[k] = int(opts[k])
+            if "idle-timeout" in opts: req["idle_timeout"] = int(opts["idle-timeout"])
             out(call(req, timeout=30), pretty)
         elif sub == "destroy":
-            if len(pos) < 2:
-                out({"ok": False, "error": "usage: andcli vdisplay destroy <id>"})
-            out(call({"cmd": "vdisplay_destroy", "display": int(pos[1])}), pretty)
+            if opts.get("all"):
+                out(call({"cmd": "vdisplay_destroy", "all": True}), pretty)
+            else:
+                if len(pos) < 2:
+                    out({"ok": False, "error": "usage: andcli vdisplay destroy <id> | --all"})
+                out(call({"cmd": "vdisplay_destroy", "display": int(pos[1])}), pretty)
         elif sub == "list":
             out(call({"cmd": "vdisplay_list"}), pretty)
         else:
@@ -242,12 +247,14 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
         if "display" in opts or os.environ.get("ANDCLI_DISPLAY"):
             req["display"] = disp(opts)
         if "hold" in opts: req["hold"] = int(opts["hold"])
+        if opts.get("verify"): req["verify"] = True
         out(call(req), pretty)
     elif cmd == "swipe":
         if len(pos) < 4:
             out({"ok": False, "error": "usage: andcli swipe x1 y1 x2 y2 [--ms MS]"})
         req = {"cmd": "swipe", "x1": int(pos[0]), "y1": int(pos[1]), "x2": int(pos[2]), "y2": int(pos[3]), "display": disp(opts)}
         if "ms" in opts: req["ms"] = int(opts["ms"])
+        if opts.get("verify"): req["verify"] = True
         out(call(req), pretty)
     elif cmd == "key":
         if not pos:
@@ -255,6 +262,7 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
         k = pos[0]
         req = {"cmd": "key", "code": int(k)} if k.isdigit() else {"cmd": "key", "name": k}
         req["display"] = disp(opts)
+        if opts.get("verify"): req["verify"] = True
         out(call(req), pretty)
     elif cmd == "text":
         if not pos:
@@ -296,6 +304,19 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
         if not pos:
             out({"ok": False, "error": "usage: andcli sh <cmdline>"})
         out(call({"cmd": "sh", "cmdline": " ".join(pos)}, timeout=30), pretty)
+    elif cmd == "stats":
+        info = call({"cmd": "info"})
+        vd = call({"cmd": "vdisplay_list"})
+        ka = call({"cmd": "keepawake", "action": "status"})
+        ov = call({"cmd": "overlay_status"})
+        pid = info.get("pid")
+        mem = ""
+        try:
+            mem = subprocess.run(["su", "-c", "ps -o pid,rss -p %s" % pid], capture_output=True, text=True, timeout=5).stdout.strip()
+        except Exception:
+            pass
+        out({"ok": True, "cmd": "stats", "daemon": info, "memory": mem, "keepawake": ka,
+             "overlay": ov, "vdisplays": vd.get("displays", [])}, pretty)
     elif cmd == "bench":
         lat, timings = [], []
         for _ in range(10):
