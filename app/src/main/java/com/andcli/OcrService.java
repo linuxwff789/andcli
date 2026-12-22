@@ -65,7 +65,7 @@ public class OcrService extends Service {
                 .setOngoing(true)
                 .build();
         startForeground(1, n);
-        chinese = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build());
+        chinese = TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());
         latin = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
         pool = Executors.newFixedThreadPool(2);
         thread = new Thread(new Runnable() {
