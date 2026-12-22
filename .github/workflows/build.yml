@@ -38,6 +38,12 @@ jobs:
           ls -la build/classes.dex
           sha256sum build/classes.dex | tee build/classes.dex.sha256
 
+      - name: Cache debug keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: andcli-debug-keystore-v1
+
       - name: Build Android APK (daemon + ML Kit OCR)
         run: |
           set -e
