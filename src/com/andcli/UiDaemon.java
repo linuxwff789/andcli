@@ -1290,11 +1290,25 @@ public class UiDaemon {
     }
 
     static Map<String, Object> loadAppSettings() {
+        String raw = null;
         try {
             if (shellContext == null) shellContext = makeShellContext(Looper.getMainLooper());
             android.os.Bundle b = shellContext.getContentResolver().call(
                 android.net.Uri.parse("content://com.andcli/settings"), "settings", null, null);
-            String raw = b == null ? null : b.getString("result");
+            raw = b == null ? null : b.getString("result");
+        } catch (Throwable ignored) {}
+        if (raw == null || !raw.startsWith("{")) {
+            try {
+                String out = execShell("content call --uri content://com.andcli/settings --method settings");
+                int idx = out.indexOf("result=");
+                if (idx >= 0) {
+                    int st = out.indexOf("{", idx);
+                    int en = out.indexOf(", ok=", st);
+                    if (st >= 0) raw = en > st ? out.substring(st, en) : out.substring(st, out.lastIndexOf("}") + 1);
+                }
+            } catch (Throwable ignored) {}
+        }
+        try {
             if (raw != null && raw.startsWith("{")) {
                 Map<String, Object> m = parseFlatJson(raw);
                 if (boolOf(m.get("ok"), false)) return m;
