@@ -139,6 +139,17 @@ public class CliMain {
                 if (opts.containsKey("display")) r.put("display", Integer.parseInt(opts.get("display")));
                 if (opts.containsKey("hold")) r.put("hold", Integer.parseInt(opts.get("hold")));
                 if (flags.contains("verify")) r.put("verify", true);
+                if (flags.contains("wait-change")) r.put("wait_change", true);
+                if (opts.containsKey("wait-timeout")) r.put("wait_timeout", Integer.parseInt(opts.get("wait-timeout")));
+                return r;
+            case "tap-text":
+                if (pos.isEmpty()) return null;
+                r.put("cmd", "tap_text");
+                r.put("text", String.join(" ", pos));
+                r.put("display", intOpt(opts, "display", 0));
+                if (flags.contains("exact")) r.put("exact", true);
+                if (flags.contains("wait-change")) r.put("wait_change", true);
+                if (opts.containsKey("wait-timeout")) r.put("wait_timeout", Integer.parseInt(opts.get("wait-timeout")));
                 return r;
             case "swipe":
                 if (pos.size() < 4) return null;
@@ -150,6 +161,8 @@ public class CliMain {
                 r.put("display", intOpt(opts, "display", 0));
                 if (opts.containsKey("ms")) r.put("ms", Integer.parseInt(opts.get("ms")));
                 if (flags.contains("verify")) r.put("verify", true);
+                if (flags.contains("wait-change")) r.put("wait_change", true);
+                if (opts.containsKey("wait-timeout")) r.put("wait_timeout", Integer.parseInt(opts.get("wait-timeout")));
                 return r;
             case "key":
                 if (pos.isEmpty()) return null;
@@ -158,6 +171,8 @@ public class CliMain {
                 else r.put("name", pos.get(0));
                 r.put("display", intOpt(opts, "display", 0));
                 if (flags.contains("verify")) r.put("verify", true);
+                if (flags.contains("wait-change")) r.put("wait_change", true);
+                if (opts.containsKey("wait-timeout")) r.put("wait_timeout", Integer.parseInt(opts.get("wait-timeout")));
                 return r;
             case "text":
                 r.put("cmd", "text");
@@ -273,7 +288,7 @@ public class CliMain {
     static void usage() {
         System.out.println("andcli (APK native CLI)\n"
                 + "usage: CliMain <command> [args] [--display N] [--verify] ...\n"
-                + "commands: observe find tap swipe key text launch wait screenshot ocr\n"
+                + "commands: observe find tap tap-text swipe key text launch wait screenshot ocr\n"
                 + "          vdisplay create|destroy|list overlay show|hide|status keepawake\n"
                 + "          info stats sh exec '<json>' ping\n"
                 + "examples:\n"

@@ -296,6 +296,7 @@ public class UiDaemon {
         final HashMap<String, Elem> map = new HashMap<>();
         final java.util.HashSet<String> seen = new java.util.HashSet<>();
         long hash = 0xcbf29ce484222325L;
+        boolean includeInHash = true;
         int nodeCount = 0;
         boolean truncated = false;
         final int maxElems;
@@ -303,10 +304,11 @@ public class UiDaemon {
         Builder(int maxElems) { this.maxElems = maxElems; }
 
         void mix(String s) {
+            if (!includeInHash) return;
             if (s == null) return;
             for (int i = 0; i < s.length(); i++) { hash ^= s.charAt(i); hash *= 0x100000001b3L; }
         }
-        void mixInt(int v) { hash ^= v; hash *= 0x100000001b3L; }
+        void mixInt(int v) { if (!includeInHash) return; hash ^= v; hash *= 0x100000001b3L; }
 
         void visit(AccessibilityNodeInfo n, int depth, List<String> texts, boolean[] hasApp) {
             if (n == null || depth > 80 || nodeCount > 6000) { truncated = true; return; }
@@ -437,6 +439,7 @@ public class UiDaemon {
                     .append(",\"focused\":").append(jbool(w.isFocused()))
                     .append(",\"bounds\":[").append(wr.left).append(",").append(wr.top).append(",").append(wr.right).append(",").append(wr.bottom).append("]}");
                 if (type == AccessibilityWindowInfo.TYPE_APPLICATION) hasApp = true;
+                b.includeInHash = (type == AccessibilityWindowInfo.TYPE_APPLICATION);
                 boolean isTopApp = focusPkg.isEmpty() && type == AccessibilityWindowInfo.TYPE_APPLICATION && pkg.length() > 0;
                 if (isTopApp) { focusPkg = pkg; focusTitle = titleS; }
                 if (root != null) {
@@ -1379,6 +1382,36 @@ public class UiDaemon {
         return resp;
     }
 
+
+    /** Verify or wait for the app-window tree hash to change after an action. Returns JSON fragment like ,"changed":true,"wait_ms":123 */
+    static String waitAfterAction(int display, String beforeHash, boolean verify, boolean waitChange, int timeoutMs) {
+        if (!verify && !waitChange) return "";
+        if (verify && !waitChange) {
+            sleep(120);
+            boolean changed = !readTree(1, false, display).hash.equals(beforeHash);
+            return ",\"changed\":" + jbool(changed);
+        }
+        long t0 = SystemClock.uptimeMillis();
+        long deadline = t0 + Math.max(100, timeoutMs);
+        boolean changed = false;
+        long lastEc = eventCount;
+        long lastCheck = 0;
+        while (SystemClock.uptimeMillis() < deadline) {
+            long now = SystemClock.uptimeMillis();
+            if (eventCount != lastEc || now - lastCheck >= 200) {
+                lastEc = eventCount;
+                lastCheck = now;
+                if (!readTree(1, false, display).hash.equals(beforeHash)) {
+                    changed = true;
+                    break;
+                }
+            }
+            sleep(30);
+        }
+        long elapsed = SystemClock.uptimeMillis() - t0;
+        return ",\"changed\":" + jbool(changed) + ",\"wait_ms\":" + elapsed;
+    }
+
     // ---------- command dispatch ----------
     static String handle(Map<String, Object> req) {
         String cmd = str(req.get("cmd"));
@@ -1433,6 +1466,46 @@ public class UiDaemon {
             if ("keepawake".equals(cmd)) {
                 return keepAwakeCmd(str(req.get("action")));
             }
+            if ("tap_text".equals(cmd)) {
+                String text = str(req.get("text"));
+                if (text == null || text.isEmpty()) return err("bad_args", "need text");
+                int display = intOf(req.get("display"), 0);
+                touchDisplay(display);
+                readTree(400, false, display);
+                String needle = text.toLowerCase();
+                boolean exact = boolOf(req.get("exact"), false);
+                Elem best = null;
+                int bestScore = Integer.MAX_VALUE;
+                for (Elem e : refs.values()) {
+                    if (e.display != display) continue;
+                    String lab = e.label == null ? "" : e.label;
+                    String desc = e.desc == null ? "" : e.desc;
+                    String hay = (lab + " " + desc).toLowerCase();
+                    boolean match;
+                    if (exact) match = lab.toLowerCase().equals(needle) || desc.toLowerCase().equals(needle);
+                    else match = hay.contains(needle);
+                    if (!match || !e.enabled) continue;
+                    int score = 0;
+                    if (!exact && !lab.toLowerCase().equals(needle)) score += 2;
+                    if (!e.clickable) score += 4;
+                    if (e.secret) score += 100;
+                    int area = (e.x2 - e.x1) * (e.y2 - e.y1);
+                    if (score < bestScore || (score == bestScore && best != null && area < (best.x2 - best.x1) * (best.y2 - best.y1))) {
+                        best = e; bestScore = score;
+                    }
+                }
+                if (best == null) return err("text_not_found", "no element matching: " + text);
+                int x = best.centerX(), y = best.centerY();
+                boolean waitChange = boolOf(req.get("wait_change"), false);
+                int waitTimeout = intOf(req.get("wait_timeout"), 4000);
+                String beforeHash = waitChange ? readTree(1, false, display).hash : null;
+                long t0b = SystemClock.uptimeMillis();
+                long ms = tapAt(x, y, 0, display);
+                if (ms < 0) return err("inject_failed", "injectInputEvent returned false");
+                String vf = waitAfterAction(display, beforeHash, false, waitChange, waitTimeout);
+                return "{\"ok\":true,\"cmd\":\"tap_text\",\"text\":" + q(best.label) + ",\"ref\":" + q(best.ref)
+                    + ",\"x\":" + x + ",\"y\":" + y + ",\"display\":" + display + ",\"inject_ms\":" + ms + vf + "}";
+            }
             if ("tap".equals(cmd)) {
                 int x, y, display = intOf(req.get("display"), -1);
                 String ref = str(req.get("ref"));
@@ -1449,16 +1522,13 @@ public class UiDaemon {
                 if (!beforeDisplayUse(display)) return err("display_not_interactive", "display " + display + " is not interactive");
                 touchDisplay(display);
                 boolean verify = boolOf(req.get("verify"), false);
-                String beforeHash = verify ? readTree(1, false, display).hash : null;
+                boolean waitChange = boolOf(req.get("wait_change"), false);
+                int waitTimeout = intOf(req.get("wait_timeout"), 4000);
+                String beforeHash = (verify || waitChange) ? readTree(1, false, display).hash : null;
                 int hold = intOf(req.get("hold"), 0);
                 long ms = tapAt(x, y, hold, display);
                 if (ms < 0) return err("inject_failed", "injectInputEvent returned false");
-                String vf = "";
-                if (verify) {
-                    sleep(150);
-                    boolean changed = !readTree(1, false, display).hash.equals(beforeHash);
-                    vf = ",\"changed\":" + jbool(changed);
-                }
+                String vf = waitAfterAction(display, beforeHash, verify, waitChange, waitTimeout);
                 return "{\"ok\":true,\"cmd\":\"tap\",\"x\":" + x + ",\"y\":" + y + ",\"display\":" + display + ",\"hold_ms\":" + hold + ",\"inject_ms\":" + ms + vf + "}";
             }
             if ("swipe".equals(cmd)) {
@@ -1470,15 +1540,12 @@ public class UiDaemon {
                 if (!beforeDisplayUse(display)) return err("display_not_interactive", "display " + display + " is not interactive");
                 touchDisplay(display);
                 boolean verify = boolOf(req.get("verify"), false);
-                String beforeHash = verify ? readTree(1, false, display).hash : null;
+                boolean waitChange = boolOf(req.get("wait_change"), false);
+                int waitTimeout = intOf(req.get("wait_timeout"), 4000);
+                String beforeHash = (verify || waitChange) ? readTree(1, false, display).hash : null;
                 long took = swipeAt(x1, y1, x2, y2, ms, display);
                 if (took < 0) return err("inject_failed", "injectInputEvent returned false");
-                String vf = "";
-                if (verify) {
-                    sleep(150);
-                    boolean changed = !readTree(1, false, display).hash.equals(beforeHash);
-                    vf = ",\"changed\":" + jbool(changed);
-                }
+                String vf = waitAfterAction(display, beforeHash, verify, waitChange, waitTimeout);
                 return "{\"ok\":true,\"cmd\":\"swipe\",\"display\":" + display + ",\"inject_ms\":" + took + vf + "}";
             }
             if ("key".equals(cmd)) {
@@ -1511,15 +1578,12 @@ public class UiDaemon {
                 if (!beforeDisplayUse(display)) return err("display_not_interactive", "display " + display + " is not interactive");
                 touchDisplay(display);
                 boolean verify = boolOf(req.get("verify"), false);
-                String beforeHash = verify ? readTree(1, false, display).hash : null;
+                boolean waitChange = boolOf(req.get("wait_change"), false);
+                int waitTimeout = intOf(req.get("wait_timeout"), 4000);
+                String beforeHash = (verify || waitChange) ? readTree(1, false, display).hash : null;
                 boolean ok = injectKeyCode(code, display);
                 if (!ok) return err("inject_failed", "injectInputEvent returned false");
-                String vf = "";
-                if (verify) {
-                    sleep(150);
-                    boolean changed = !readTree(1, false, display).hash.equals(beforeHash);
-                    vf = ",\"changed\":" + jbool(changed);
-                }
+                String vf = waitAfterAction(display, beforeHash, verify, waitChange, waitTimeout);
                 return "{\"ok\":true,\"cmd\":\"key\",\"code\":" + code + ",\"display\":" + display + ",\"inject_ms\":" + (SystemClock.uptimeMillis() - t0) + vf + "}";
             }
             if ("text".equals(cmd)) {
@@ -1626,6 +1690,7 @@ public class UiDaemon {
         boolean change = boolOf(req.get("change"), false);
         boolean idle = boolOf(req.get("idle"), false);
         int timeout = intOf(req.get("timeout"), 5000);
+        boolean hasQuiet = req.containsKey("quiet");
         int quietMs = intOf(req.get("quiet"), 300);
         int poll = intOf(req.get("poll"), 40);
         long deadline = t0 + timeout;
@@ -1661,6 +1726,7 @@ public class UiDaemon {
                     TreeResult cur = readTree(1, text != null || gone != null, display);
                     if (change) {
                         if (!cur.hash.equals(baselineHash)) {
+                            if (!hasQuiet) { met = true; break; }
                             long age = lastEventAt == 0 ? 1000000 : now - lastEventAt;
                             if (age >= quietMs) { met = true; break; }
                         }

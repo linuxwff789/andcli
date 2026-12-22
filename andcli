@@ -62,7 +62,7 @@ def apk_path():
 
 def deploy():
     su("mkdir -p %s && chmod 777 %s" % (TMP, TMP))
-    apk = apk_path()
+    apk = None if os.environ.get("ANDCLI_USE_DEX") == "1" else apk_path()
     if apk:
         classpath = apk
     else:
@@ -144,8 +144,9 @@ def main():
   start | stop | status | info
   observe [--max N] [--texts] [--pretty]
   find <text> [--max N]
-  tap <x> <y> | tap @eN [--hold MS]
-  swipe <x1> <y1> <x2> <y2> [--ms MS]
+  tap <x> <y> | tap @eN [--hold MS] [--verify] [--wait-change] [--wait-timeout MS]
+  tap-text <text> [--display N] [--exact] [--wait-change] [--wait-timeout MS]
+  swipe <x1> <y1> <x2> <y2> [--ms MS] [--verify] [--wait-change]
   key <back|home|recents|enter|tab|delete|esc|up|down|left|right|space|paste|wakeup|sleep|CODE>
   text <string> [--ref @eN]
   launch <package> [--display N]
@@ -265,6 +266,16 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
             req["display"] = disp(opts)
         if "hold" in opts: req["hold"] = int(opts["hold"])
         if opts.get("verify"): req["verify"] = True
+        if opts.get("wait-change"): req["wait_change"] = True
+        if "wait-timeout" in opts: req["wait_timeout"] = int(opts["wait-timeout"])
+        out(call(req), pretty)
+    elif cmd == "tap-text":
+        if not pos:
+            out({"ok": False, "error": "usage: andcli tap-text <text> [--display N] [--exact] [--wait-change]"})
+        req = {"cmd": "tap_text", "text": " ".join(pos), "display": disp(opts)}
+        if opts.get("exact"): req["exact"] = True
+        if opts.get("wait-change"): req["wait_change"] = True
+        if "wait-timeout" in opts: req["wait_timeout"] = int(opts["wait-timeout"])
         out(call(req), pretty)
     elif cmd == "swipe":
         if len(pos) < 4:
@@ -272,6 +283,8 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
         req = {"cmd": "swipe", "x1": int(pos[0]), "y1": int(pos[1]), "x2": int(pos[2]), "y2": int(pos[3]), "display": disp(opts)}
         if "ms" in opts: req["ms"] = int(opts["ms"])
         if opts.get("verify"): req["verify"] = True
+        if opts.get("wait-change"): req["wait_change"] = True
+        if "wait-timeout" in opts: req["wait_timeout"] = int(opts["wait-timeout"])
         out(call(req), pretty)
     elif cmd == "key":
         if not pos:
@@ -280,6 +293,8 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
         req = {"cmd": "key", "code": int(k)} if k.isdigit() else {"cmd": "key", "name": k}
         req["display"] = disp(opts)
         if opts.get("verify"): req["verify"] = True
+        if opts.get("wait-change"): req["wait_change"] = True
+        if "wait-timeout" in opts: req["wait_timeout"] = int(opts["wait-timeout"])
         out(call(req), pretty)
     elif cmd == "text":
         if not pos:

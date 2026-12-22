@@ -92,7 +92,9 @@ andcli overlay hide
 - **Virtual display cap**: max 8 (`too_many_displays` beyond that).
 - **Idle timeout**: `vdisplay create --idle-timeout MS` auto-destroys the display when unused (observe/tap/swipe/key/text/launch/screenshot/overlay touch it); reaper runs every 10 s.
 - **`vdisplay destroy --all`** destroys all displays and releases the keep-awake lock.
-- **Event-driven `wait`**: `--change/--text/--gone` only re-read the tree when accessibility events arrive (plus a 250–300 ms fallback), not on every 60 ms poll.
+- **Event-driven `wait`**: `--change/--text/--gone` only re-read the tree when accessibility events arrive (plus a 250–300 ms fallback), not on every 60 ms poll. `--change` now returns as soon as the app-window hash changes (pass `--quiet MS` only if you really need event silence; constant-animation pages no longer time out).
+- **Semantic hash**: tree hashes only include `TYPE_APPLICATION` windows, so status-bar clock/notifications/animations don't produce false `changed:true`.
+- **`tap --wait-change` / `tap-text <text> --wait-change`**: captures the hash before the action and polls until it changes (timeout configurable), returning `changed` and `wait_ms`; `tap-text` finds the best matching element (clickable first) and taps it in one call.
 - **`--verify`** on tap/swipe/key compares the tree hash before/after and returns `changed: true/false` (helps catch dropped injections while the display is non-interactive).
 - **Input guard**: before injecting, the daemon checks `isDisplayInteractive(displayId)` and fails with `display_not_interactive` instead of silently losing input.
 - **Text fallback**: `ACTION_SET_TEXT` → ASCII key events → clipboard paste (Ctrl+A / Ctrl+V).
