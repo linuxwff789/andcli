@@ -2,9 +2,13 @@ package com.andcli;
 
 import android.content.ContentProvider;
 import android.content.ContentValues;
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
+
+import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -32,9 +36,70 @@ public class CommandProvider extends ContentProvider {
     @Override public int delete(Uri uri, String selection, String[] selectionArgs) { return 0; }
     @Override public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) { return 0; }
 
+    static final String PREFS = "andcli_settings";
+
+    static SharedPreferences prefs(Context c) {
+        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    static int clamp(int v, int lo, int hi, int def) {
+        if (v < lo || v > hi) return def;
+        return v;
+    }
+
+    static String settingsJson(Context c) {
+        SharedPreferences p = prefs(c);
+        String action = p.getString("close_action", "hide");
+        if (!"destroy".equals(action) && !"stop_app".equals(action)) action = "hide";
+        int width = clamp(p.getInt("width", 300), 120, 1000, 300);
+        int x = clamp(p.getInt("x", 30), 0, 2400, 30);
+        int y = clamp(p.getInt("y", 260), 0, 2400, 260);
+        int opacity = clamp(p.getInt("opacity", 100), 30, 100, 100);
+        return "{\"ok\":true,\"cmd\":\"settings\""
+            + ",\"close_action\":\"" + esc(action) + "\""
+            + ",\"width\":" + width
+            + ",\"x\":" + x + ",\"y\":" + y
+            + ",\"opacity\":" + opacity + "}";
+    }
+
     @Override
     public Bundle call(String method, String arg, Bundle extras) {
         Bundle out = new Bundle();
+        if ("settings".equals(method) || "get_settings".equals(method)) {
+            Context c = getContext();
+            String json = settingsJson(c);
+            out.putBoolean("ok", true);
+            out.putString("result", json);
+            return out;
+        }
+        if ("settings_set".equals(method) || "set_settings".equals(method)) {
+            Context c = getContext();
+            try {
+                String a = arg == null ? "" : arg.trim();
+                if (extras != null) {
+                    if (a.isEmpty()) a = extras.getString("json", "");
+                    if (a.isEmpty()) a = extras.getString("arg", "");
+                }
+                JSONObject j = new JSONObject(a);
+                SharedPreferences.Editor e = prefs(c).edit();
+                if (j.has("close_action")) {
+                    String act = j.optString("close_action", "hide");
+                    if (!"destroy".equals(act) && !"stop_app".equals(act)) act = "hide";
+                    e.putString("close_action", act);
+                }
+                if (j.has("width")) e.putInt("width", clamp(j.optInt("width", 300), 120, 1000, 300));
+                if (j.has("x")) e.putInt("x", clamp(j.optInt("x", 30), 0, 2400, 30));
+                if (j.has("y")) e.putInt("y", clamp(j.optInt("y", 260), 0, 2400, 260));
+                if (j.has("opacity")) e.putInt("opacity", clamp(j.optInt("opacity", 100), 30, 100, 100));
+                e.apply();
+                out.putBoolean("ok", true);
+                out.putString("result", settingsJson(c));
+            } catch (Throwable t) {
+                out.putBoolean("ok", false);
+                out.putString("result", "{\"ok\":false,\"error\":\"bad_settings\"}");
+            }
+            return out;
+        }
         String raw = arg;
         if (raw == null || raw.isEmpty()) {
             if (extras != null) raw = extras.getString("json");

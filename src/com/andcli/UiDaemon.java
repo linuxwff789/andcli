@@ -131,6 +131,8 @@ public class UiDaemon {
     static Bitmap overlayThumb;
     static Canvas overlayThumbCanvas;
     static final Paint overlayThumbPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    static volatile String overlayCloseAction = "hide";
+    static final ConcurrentHashMap<Integer, String> displayPkg = new ConcurrentHashMap<>();
 
     static class Elem {
         String ref, role, label, desc, rid, cls, hint;
@@ -471,6 +473,7 @@ public class UiDaemon {
                 }
             }
             windowsJson.append("]");
+            if (targetDisplay != 0 && focusPkg.length() > 0) displayPkg.put(targetDisplay, focusPkg);
             long t2 = SystemClock.uptimeMillis();
             tr.treeMs = t2 - t1;
             // build JSON
@@ -1004,6 +1007,7 @@ public class UiDaemon {
     static String destroyVDisplay(int id) {
         VDisplay v = vdisplays.remove(id);
         if (v == null) return err("not_found", "no such virtual display: " + id);
+        displayPkg.remove(id);
         stopDisplayAwake(id);
         updateKeepLock();
         try { if (v.reader != null) v.reader.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
@@ -1169,6 +1173,7 @@ public class UiDaemon {
 
     static void runOverlay(Runnable r) {
         ensureOverlayThread();
+        if (Thread.currentThread() == overlayThread) { r.run(); return; }
         final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
         final Throwable[] err = new Throwable[1];
         overlayHandler.post(new Runnable() {
@@ -1203,7 +1208,7 @@ public class UiDaemon {
         }
     }
 
-    static String showOverlay(int displayId, int x, int y, int width, int height) {
+    static String showOverlay(int displayId, int x, int y, int width, int height, int opacityPct) {
         VDisplay v = vdisplays.get(displayId);
         if (v == null) return err("not_found", "no such virtual display: " + displayId);
         if (width <= 0) width = 270;
@@ -1224,10 +1229,11 @@ public class UiDaemon {
                         PixelFormat.TRANSLUCENT);
                     lp.gravity = Gravity.TOP | Gravity.START;
                     lp.x = fx; lp.y = fy;
+                    lp.alpha = Math.max(0.25f, Math.min(1f, opacityPct / 100f));
                     lp.packageName = "com.android.shell";
                     lp.setTitle("andcli-preview");
                     OverlayView root = new OverlayView(shellContext, wm, lp, new Runnable() {
-                        @Override public void run() { hideOverlayQuiet(); }
+                        @Override public void run() { onOverlayUserClose(); }
                     });
                     wm.addView(root, lp);
                     overlayView = root;
@@ -1279,7 +1285,97 @@ public class UiDaemon {
             return err("overlay_failed", String.valueOf(t));
         }
         return "{\"ok\":true,\"cmd\":\"overlay_show\",\"display\":" + displayId
-            + ",\"x\":" + fx + ",\"y\":" + fy + ",\"width\":" + fw + ",\"height\":" + fh + "}";
+            + ",\"x\":" + fx + ",\"y\":" + fy + ",\"width\":" + fw + ",\"height\":" + fh
+            + ",\"opacity\":" + opacityPct + ",\"close_action\":" + q(overlayCloseAction) + "}";
+    }
+
+    static Map<String, Object> loadAppSettings() {
+        try {
+            if (shellContext == null) shellContext = makeShellContext(Looper.getMainLooper());
+            android.os.Bundle b = shellContext.getContentResolver().call(
+                android.net.Uri.parse("content://com.andcli/settings"), "settings", null, null);
+            String raw = b == null ? null : b.getString("result");
+            if (raw != null && raw.startsWith("{")) {
+                Map<String, Object> m = parseFlatJson(raw);
+                if (boolOf(m.get("ok"), false)) return m;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    static Map<String, Object> readSettings() {
+        Map<String, Object> m = loadAppSettings();
+        Map<String, Object> s = new HashMap<>();
+        String ca = m == null ? "hide" : str(m.get("close_action"));
+        if (!"destroy".equals(ca) && !"stop_app".equals(ca)) ca = "hide";
+        int w = m == null ? 300 : intOf(m.get("width"), 300);
+        int x = m == null ? 30 : intOf(m.get("x"), 30);
+        int y = m == null ? 260 : intOf(m.get("y"), 260);
+        int op = m == null ? 100 : intOf(m.get("opacity"), 100);
+        if (w < 120) w = 120;
+        if (w > 1000) w = 1000;
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (op < 30) op = 30;
+        if (op > 100) op = 100;
+        s.put("close_action", ca);
+        s.put("width", w); s.put("x", x); s.put("y", y); s.put("opacity", op);
+        return s;
+    }
+
+    static String settingsCmd() {
+        Map<String, Object> s = readSettings();
+        return "{\"ok\":true,\"cmd\":\"settings\""
+            + ",\"close_action\":" + q(str(s.get("close_action")))
+            + ",\"width\":" + s.get("width")
+            + ",\"x\":" + s.get("x") + ",\"y\":" + s.get("y")
+            + ",\"opacity\":" + s.get("opacity") + "}";
+    }
+
+    static boolean isSafeStopPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        if (pkg.equals("android") || pkg.equals("com.android.systemui")
+            || pkg.equals("com.android.launcher3") || pkg.equals("com.android.settings")
+            || pkg.equals("com.android.phone") || pkg.equals("com.android.server.telecom")
+            || pkg.equals("com.andcli") || pkg.startsWith("com.android.systemui")) return false;
+        return pkg.matches("[A-Za-z0-9_.]+");
+    }
+
+    static void onOverlayUserClose() {
+        int disp = overlayDisplay;
+        String action = overlayCloseAction;
+        hideOverlayQuiet();
+        if (disp < 0) return;
+        if ("destroy".equals(action)) {
+            destroyVDisplay(disp);
+        } else if ("stop_app".equals(action)) {
+            String pkg = displayPkg.get(disp);
+            if (pkg == null) {
+                try { readTree(1, false, disp); } catch (Throwable ignored) {}
+                pkg = displayPkg.get(disp);
+            }
+            destroyVDisplay(disp);
+            if (isSafeStopPackage(pkg)) {
+                try { execShell("am force-stop " + pkg); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    static String overlayShowCmd(Map<String, Object> req) {
+        Map<String, Object> s = readSettings();
+        int dw = intOf(s.get("width"), 300);
+        int dx = intOf(s.get("x"), 30);
+        int dy = intOf(s.get("y"), 260);
+        int dop = intOf(s.get("opacity"), 100);
+        String ca = str(s.get("close_action"));
+        if (!"destroy".equals(ca) && !"stop_app".equals(ca)) ca = "hide";
+        int display = intOf(req.get("display"), -1);
+        int x = req.containsKey("x") ? intOf(req.get("x"), dx) : dx;
+        int y = req.containsKey("y") ? intOf(req.get("y"), dy) : dy;
+        int width = req.containsKey("width") ? intOf(req.get("width"), dw) : dw;
+        int height = req.containsKey("height") ? intOf(req.get("height"), 0) : 0;
+        overlayCloseAction = ca;
+        return showOverlay(display, x, y, width, height, dop);
     }
 
     static void hideOverlayQuiet() {
@@ -1563,8 +1659,10 @@ public class UiDaemon {
                 return listVDisplays();
             }
             if ("overlay_show".equals(cmd)) {
-                return showOverlay(intOf(req.get("display"), -1), intOf(req.get("x"), 24), intOf(req.get("y"), 120),
-                    intOf(req.get("width"), 270), intOf(req.get("height"), 0));
+                return overlayShowCmd(req);
+            }
+            if ("settings".equals(cmd)) {
+                return settingsCmd();
             }
             if ("overlay_hide".equals(cmd)) {
                 return hideOverlay();
@@ -1781,6 +1879,7 @@ public class UiDaemon {
                 touchDisplay(display);
                 String r = launchOnDisplay(pkg, display);
                 if (r.contains("\"ok\":true")) {
+                    if (display != 0) displayPkg.put(display, pkg);
                     r = r.substring(0, r.length() - 1) + ",\"ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
                 }
                 return r;

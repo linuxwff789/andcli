@@ -167,6 +167,7 @@ def main():
   vdisplay destroy [id] | vdisplay list
   overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
   overlay hide | overlay status
+  settings
   keepawake on | off | auto | status
   ocr [--display N] [--lang chi_sim+eng] [--psm 6] [--min-conf 30] [--text-only]
   stats
@@ -211,6 +212,10 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
             out(call({"cmd": "vdisplay_list"}), pretty)
         else:
             out({"ok": False, "error": "unknown vdisplay subcommand: " + sub})
+        return
+
+    if cmd == "settings":
+        out(call({"cmd": "settings"}), pretty)
         return
 
     if cmd == "keepawake":

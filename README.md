@@ -43,6 +43,7 @@ andcli vdisplay list
 andcli overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
 andcli overlay hide
 andcli overlay status
+andcli settings
 andcli keepawake on | off | auto | status
 andcli ocr [--display N] [--lang chi_sim+eng] [--psm 6] [--min-conf 30] [--text-only]
 andcli stats
@@ -70,6 +71,13 @@ andcli vdisplay destroy 6
 - Main screen stays usable while the app runs on the virtual display.
 
 ## Floating preview overlay
+
+打开 andcli App 可以设置小窗行为（保存后下一次 overlay show / 点击小窗 × 生效）：
+
+- **关闭小窗时的动作**：`仅关闭小窗`（虚拟屏应用继续运行）/ `关闭小窗并销毁虚拟屏` / `关闭小窗并停止应用`（销毁虚拟屏并 force-stop 当前虚拟屏上的应用）
+- **默认宽度**（120–1000 px）、**默认位置 X/Y**、**不透明度**（30–100%）
+- `overlay show` 未传对应参数时自动使用这些默认值；`andcli settings` 可查看当前生效配置
+- 点击小窗右上角 `×` 立即关闭（修复了此前同线程等待造成的约 5 秒延迟）
 
 ```sh
 andcli vdisplay create
