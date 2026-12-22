@@ -43,6 +43,7 @@ andcli vdisplay list
 andcli overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
 andcli overlay hide
 andcli overlay status
+andcli keepawake on | off | auto | status
 andcli bench
 ```
 
@@ -83,6 +84,22 @@ andcli overlay hide
 - `overlay hide` removes the window; `overlay status` reports `shown`, `display`, `has_frame`, `ticks`, position and size.
 
 ## Lock screen / screen off behavior
+
+### `keepawake` (prevent system sleep when screen is off)
+
+```sh
+andcli keepawake status   # {"mode":"auto","held":true,"vdisplays":1}
+andcli keepawake on       # always hold a PARTIAL_WAKE_LOCK
+andcli keepawake off      # release it (allow normal sleep)
+andcli keepawake auto     # default: hold while any virtual display exists
+```
+
+- `auto` (default) acquires `PARTIAL_WAKE_LOCK` (`andcli:keep`, uid 2000) whenever at least one virtual display exists, and releases it when the last virtual display is destroyed.
+- With the lock held, pressing power turns the panel off (`screenState=SCREEN_STATE_OFF`) but the system stays `mWakefulness=Awake`, the virtual display group stays interactive, and `tap` / `key` / `swipe` on the virtual display still work.
+- Use `keepawake off` if you want the device to sleep normally; `keepawake on` forces it on even without a virtual display.
+- Battery cost: a partial wake lock keeps the CPU from suspending while held.
+
+
 
 - Virtual displays are kept awake with a per-display `IPowerManager.userActivity(displayId, uptime, EVENT_TOUCH, 0)` pulse every 4 s (Mika `DisplayAwake` approach), started on `vdisplay create` and stopped on destroy.
 - Before injecting input or launching an app on a virtual display, the daemon checks whether the main screen is interactive and waits ~500 ms after a per-display wake if available.

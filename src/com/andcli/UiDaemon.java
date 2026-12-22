@@ -98,6 +98,9 @@ public class UiDaemon {
     static java.lang.reflect.Method wakeDisplayMethod;
     static java.lang.reflect.Method isInteractiveMethod;
     static ScheduledExecutorService awakeExec;
+    static android.os.PowerManager.WakeLock keepLock;
+    static String keepAwakeMode = "auto";
+
     static final ConcurrentHashMap<Integer, ScheduledFuture<?>> awakeTasks = new ConcurrentHashMap<>();
     static final ConcurrentHashMap<Integer, Long> displayWokeAt = new ConcurrentHashMap<>();
     static HandlerThread overlayThread;
@@ -636,6 +639,41 @@ public class UiDaemon {
 
 
 
+
+    // ---------- optional system keep-awake (partial wake lock) ----------
+    static void updateKeepLock() {
+        try {
+            if (shellContext == null) shellContext = makeShellContext(Looper.getMainLooper());
+            android.os.PowerManager pm = (android.os.PowerManager) shellContext.getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return;
+            boolean want = "on".equals(keepAwakeMode) || ("auto".equals(keepAwakeMode) && !vdisplays.isEmpty());
+            if (want) {
+                if (keepLock == null) {
+                    keepLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "andcli:keep");
+                    keepLock.setReferenceCounted(false);
+                }
+                if (!keepLock.isHeld()) keepLock.acquire();
+            } else {
+                if (keepLock != null && keepLock.isHeld()) keepLock.release();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    static String keepAwakeCmd(String action) {
+        try {
+            if (action == null) action = "status";
+            if ("on".equals(action) || "off".equals(action) || "auto".equals(action)) {
+                keepAwakeMode = action;
+                updateKeepLock();
+            }
+            boolean held = keepLock != null && keepLock.isHeld();
+            return "{\"ok\":true,\"cmd\":\"keepawake\",\"mode\":\"" + keepAwakeMode + "\",\"held\":" + jbool(held)
+                + ",\"vdisplays\":" + vdisplays.size() + "}";
+        } catch (Throwable t) {
+            return err("keepawake_failed", String.valueOf(t));
+        }
+    }
+
     // ---------- display keep-awake (borrowed from Mika DisplayAwake/DisplayWake) ----------
     static void initPower() {
         try {
@@ -871,6 +909,7 @@ public class UiDaemon {
         setFullscreenWindowingMode(id);
         setImePolicy(id);
         startDisplayAwake(id);
+        updateKeepLock();
         return "{\"ok\":true,\"cmd\":\"vdisplay_create\",\"display\":" + id
             + ",\"width\":" + w + ",\"height\":" + h + ",\"dpi\":" + dpi
             + ",\"ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
@@ -880,6 +919,7 @@ public class UiDaemon {
         VDisplay v = vdisplays.remove(id);
         if (v == null) return err("not_found", "no such virtual display: " + id);
         stopDisplayAwake(id);
+        updateKeepLock();
         try { if (v.reader != null) v.reader.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
         try { if (v.vd != null) v.vd.release(); } catch (Throwable ignored) {}
         try { if (v.reader != null) v.reader.close(); } catch (Throwable ignored) {}
@@ -1188,6 +1228,9 @@ public class UiDaemon {
             }
             if ("power_info".equals(cmd)) {
                 return powerInfo();
+            }
+            if ("keepawake".equals(cmd)) {
+                return keepAwakeCmd(str(req.get("action")));
             }
             if ("tap".equals(cmd)) {
                 int x, y, display = intOf(req.get("display"), -1);

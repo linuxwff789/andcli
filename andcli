@@ -140,6 +140,7 @@ def main():
   vdisplay destroy [id] | vdisplay list
   overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
   overlay hide | overlay status
+  keepawake on | off | auto | status
   bench
 
 All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main screen.""")
@@ -177,6 +178,11 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
             out(call({"cmd": "vdisplay_list"}), pretty)
         else:
             out({"ok": False, "error": "unknown vdisplay subcommand: " + sub})
+        return
+
+    if cmd == "keepawake":
+        action = pos[0] if pos else "status"
+        out(call({"cmd": "keepawake", "action": action}), pretty)
         return
 
     if cmd == "overlay":
