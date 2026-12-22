@@ -155,7 +155,7 @@ def main():
   observe [--max N] [--texts] [--pretty]
   find <text> [--max N]
   tap <x> <y> | tap @eN [--hold MS] [--verify] [--wait-change] [--wait-stable]
-  tap-text <text> [--display N] [--exact] [--wait-change] [--wait-stable]
+  tap-text <text> [--display N] [--exact] [--find-timeout MS] [--wait-change] [--wait-stable]
   swipe <x1> <y1> <x2> <y2> [--ms MS] [--verify] [--wait-change] [--wait-stable]
   key <back|home|recents|enter|tab|delete|esc|up|down|left|right|space|paste|wakeup|sleep|CODE>
   text <string> [--ref @eN]
@@ -285,6 +285,7 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
             out({"ok": False, "error": "usage: andcli tap-text <text> [--display N] [--exact] [--wait-change]"})
         req = {"cmd": "tap_text", "text": " ".join(pos), "display": disp(opts)}
         if opts.get("exact"): req["exact"] = True
+        if "find-timeout" in opts: req["find_timeout"] = int(opts["find-timeout"])
         if opts.get("wait-change"): req["wait_change"] = True
         if "wait-timeout" in opts: req["wait_timeout"] = int(opts["wait-timeout"])
         add_stable_opts(req, opts)

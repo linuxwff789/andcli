@@ -1583,30 +1583,51 @@ public class UiDaemon {
                 if (text == null || text.isEmpty()) return err("bad_args", "need text");
                 int display = intOf(req.get("display"), 0);
                 touchDisplay(display);
-                readTree(400, false, display);
                 String needle = text.toLowerCase();
                 boolean exact = boolOf(req.get("exact"), false);
+                int findTimeout = intOf(req.get("find_timeout"), 3000);
+                long findT0 = SystemClock.uptimeMillis();
+                long findDeadline = findT0 + Math.max(0, findTimeout);
+                int polls = 0;
                 Elem best = null;
-                int bestScore = Integer.MAX_VALUE;
-                for (Elem e : refs.values()) {
-                    if (e.display != display) continue;
-                    String lab = e.label == null ? "" : e.label;
-                    String desc = e.desc == null ? "" : e.desc;
-                    String hay = (lab + " " + desc).toLowerCase();
-                    boolean match;
-                    if (exact) match = lab.toLowerCase().equals(needle) || desc.toLowerCase().equals(needle);
-                    else match = hay.contains(needle);
-                    if (!match || !e.enabled) continue;
-                    int score = 0;
-                    if (!exact && !lab.toLowerCase().equals(needle)) score += 2;
-                    if (!e.clickable) score += 4;
-                    if (e.secret) score += 100;
-                    int area = (e.x2 - e.x1) * (e.y2 - e.y1);
-                    if (score < bestScore || (score == bestScore && best != null && area < (best.x2 - best.x1) * (best.y2 - best.y1))) {
-                        best = e; bestScore = score;
+                TreeResult foundTr = null;
+                while (true) {
+                    TreeResult tr = readTree(400, false, display);
+                    polls++;
+                    int bestScore = Integer.MAX_VALUE;
+                    for (Elem e : refs.values()) {
+                        if (e.display != display) continue;
+                        String lab = e.label == null ? "" : e.label;
+                        String desc = e.desc == null ? "" : e.desc;
+                        String hay = (lab + " " + desc).toLowerCase();
+                        boolean match;
+                        if (exact) match = lab.toLowerCase().equals(needle) || desc.toLowerCase().equals(needle);
+                        else match = hay.contains(needle);
+                        if (!match || !e.enabled) continue;
+                        int score = 0;
+                        if (!exact && !lab.toLowerCase().equals(needle)) score += 2;
+                        if (!e.clickable) score += 4;
+                        if (e.secret) score += 100;
+                        int area = (e.x2 - e.x1) * (e.y2 - e.y1);
+                        if (score < bestScore || (score == bestScore && best != null && area < (best.x2 - best.x1) * (best.y2 - best.y1))) {
+                            best = e; bestScore = score;
+                        }
+                    }
+                    if (best != null) { foundTr = tr; break; }
+                    long now = SystemClock.uptimeMillis();
+                    if (now >= findDeadline) {
+                        return "{\"ok\":false,\"code\":\"text_not_found\",\"error\":" + q("no element matching: " + text + " within " + findTimeout + "ms")
+                            + ",\"display\":" + display + ",\"polls\":" + polls + ",\"elapsed_ms\":" + (now - findT0)
+                            + ",\"hint\":\"use observe/screenshot/ocr to inspect, or increase --find-timeout\"}";
+                    }
+                    long seq = relevantEventSeq;
+                    long fallbackAt = Math.min(findDeadline, now + 150);
+                    while (SystemClock.uptimeMillis() < fallbackAt) {
+                        if (relevantEventSeq != seq) break;
+                        sleep(20);
                     }
                 }
-                if (best == null) return err("text_not_found", "no element matching: " + text);
+                long findMs = SystemClock.uptimeMillis() - findT0;
                 int x = best.centerX(), y = best.centerY();
                 boolean waitChange = boolOf(req.get("wait_change"), false);
                 boolean waitStable = boolOf(req.get("wait_stable"), false);
@@ -1616,13 +1637,14 @@ public class UiDaemon {
                 int intervalMs = intOf(req.get("interval"), 60);
                 int needSamples = intOf(req.get("samples"), 2);
                 int changeTimeout = intOf(req.get("change_timeout"), 600);
-                String beforeHash = (waitChange || waitStable) ? readTree(1, false, display).hash : null;
+                String beforeHash = (waitChange || waitStable) ? foundTr.hash : null;
                 long ms = tapAt(x, y, 0, display);
                 if (ms < 0) return err("inject_failed", "injectInputEvent returned false");
                 String vf = waitStable ? waitStableAfterAction(display, beforeHash, changeTimeout, stableTimeout, quietMs, intervalMs, needSamples)
                     : waitAfterAction(display, beforeHash, false, waitChange, waitTimeout);
                 return "{\"ok\":true,\"cmd\":\"tap_text\",\"text\":" + q(best.label) + ",\"ref\":" + q(best.ref)
-                    + ",\"x\":" + x + ",\"y\":" + y + ",\"display\":" + display + ",\"inject_ms\":" + ms + vf + "}";
+                    + ",\"x\":" + x + ",\"y\":" + y + ",\"display\":" + display + ",\"polls\":" + polls
+                    + ",\"find_ms\":" + findMs + ",\"inject_ms\":" + ms + vf + "}";
             }
             if ("tap".equals(cmd)) {
                 int x, y, display = intOf(req.get("display"), -1);

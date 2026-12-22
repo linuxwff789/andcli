@@ -149,6 +149,7 @@ public class CliMain {
                 r.put("text", String.join(" ", pos));
                 r.put("display", intOpt(opts, "display", 0));
                 if (flags.contains("exact")) r.put("exact", true);
+                if (opts.containsKey("find-timeout")) r.put("find_timeout", Integer.parseInt(opts.get("find-timeout")));
                 if (flags.contains("wait-change")) r.put("wait_change", true);
                 if (opts.containsKey("wait-timeout")) r.put("wait_timeout", Integer.parseInt(opts.get("wait-timeout")));
                 addStable(r, flags, opts);
