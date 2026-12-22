@@ -141,6 +141,7 @@ def main():
   overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
   overlay hide | overlay status
   keepawake on | off | auto | status
+  ocr [--display N] [--lang chi_sim+eng] [--psm 6] [--min-conf 30] [--text-only]
   stats
   bench
 
@@ -304,6 +305,73 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
         if not pos:
             out({"ok": False, "error": "usage: andcli sh <cmdline>"})
         out(call({"cmd": "sh", "cmdline": " ".join(pos)}, timeout=30), pretty)
+    elif cmd == "ocr":
+        import shutil, re
+        tess = shutil.which("tesseract")
+        if not tess:
+            out({"ok": False, "error": "tesseract not installed; run: pkg install tesseract"})
+        d = disp(opts)
+        lang = str(opts.get("lang", "chi_sim+eng"))
+        psm = str(opts.get("psm", "6"))
+        minconf = float(opts.get("min-conf", 30))
+        png = TMP + "/ocr.png"
+        t0 = time.time()
+        r = call({"cmd": "screenshot", "path": png, "display": d}, timeout=20)
+        if not r.get("ok"):
+            out(r, pretty)
+        shot_ms = (time.time() - t0) * 1000
+        t1 = time.time()
+        p = subprocess.run([tess, png, "stdout", "-l", lang, "--psm", psm, "tsv"],
+                           capture_output=True, text=True, timeout=60)
+        ocr_ms = (time.time() - t1) * 1000
+        if p.returncode != 0 and not p.stdout.strip():
+            out({"ok": False, "error": "tesseract failed", "stderr": p.stderr.strip()[:500]})
+        lines = {}
+        for row in p.stdout.splitlines():
+            cols = row.split("\t")
+            if len(cols) < 12 or cols[0] != "5":
+                continue
+            try:
+                left, top, w, h = int(cols[6]), int(cols[7]), int(cols[8]), int(cols[9])
+                conf = float(cols[10])
+            except Exception:
+                continue
+            text = cols[11].strip()
+            if not text or conf < minconf:
+                continue
+            key = (cols[2], cols[3], cols[4])
+            ent = lines.get(key)
+            if ent is None:
+                ent = {"words": [], "conf": [], "l": left, "t": top, "r": left + w, "b": top + h}
+                lines[key] = ent
+            # smart join: no space between CJK tokens
+            prev = ent["words"][-1] if ent["words"] else ""
+            def is_cjk(ch):
+                return "\u4e00" <= ch <= "\u9fff" or "\u3000" <= ch <= "\u30ff"
+            sep = "" if (prev and text and (is_cjk(prev[-1]) or is_cjk(text[0]))) else " "
+            ent["words"].append(prev + sep + text if prev else text)
+            ent["conf"].append(conf)
+            ent["l"] = min(ent["l"], left); ent["t"] = min(ent["t"], top)
+            ent["r"] = max(ent["r"], left + w); ent["b"] = max(ent["b"], top + h)
+        out_lines = []
+        for ent in lines.values():
+            txt = ent["words"][0] if ent["words"] else ""
+            if not txt:
+                continue
+            out_lines.append({
+                "text": txt,
+                "conf": round(sum(ent["conf"]) / len(ent["conf"]), 1),
+                "bounds": [ent["l"], ent["t"], ent["r"], ent["b"]],
+                "center": [(ent["l"] + ent["r"]) // 2, (ent["t"] + ent["b"]) // 2],
+            })
+        out_lines.sort(key=lambda e: (e["bounds"][1], e["bounds"][0]))
+        if opts.get("text-only"):
+            print("\n".join(e["text"] for e in out_lines))
+            return
+        out({"ok": True, "cmd": "ocr", "display": d,
+             "width": r.get("width"), "height": r.get("height"),
+             "lang": lang, "psm": psm, "count": len(out_lines), "lines": out_lines,
+             "timing": {"shot_ms": round(shot_ms), "ocr_ms": round(ocr_ms)}}, pretty)
     elif cmd == "stats":
         info = call({"cmd": "info"})
         vd = call({"cmd": "vdisplay_list"})

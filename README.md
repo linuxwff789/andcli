@@ -44,6 +44,7 @@ andcli overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
 andcli overlay hide
 andcli overlay status
 andcli keepawake on | off | auto | status
+andcli ocr [--display N] [--lang chi_sim+eng] [--psm 6] [--min-conf 30] [--text-only]
 andcli stats
 andcli bench
 ```
@@ -97,6 +98,19 @@ andcli overlay hide
 - **Text fallback**: `ACTION_SET_TEXT` → ASCII key events → clipboard paste (Ctrl+A / Ctrl+V).
 - **`stats`** shows daemon memory, keepawake, overlay and virtual displays.
 - Crash handler logs uncaught exceptions to `daemon.log`; `stop` cleans up displays/overlay/keep-awake.
+
+## OCR fallback
+
+```sh
+andcli ocr --display 6 --lang chi_sim+eng --psm 6 --min-conf 40
+andcli ocr --display 6 --text-only
+```
+
+- Takes a screenshot through the daemon (main screen or virtual display), then runs Termux `tesseract` on the device and parses TSV output into lines with `text`, `conf`, `bounds`, `center`.
+- Use the returned `center` coordinates with `andcli tap <x> <y> --display N`.
+- Requires `pkg install tesseract` and `chi_sim.traineddata` in `$PREFIX/share/tessdata/` (download from `tesseract-ocr/tessdata_fast`).
+- Typical latency: ~0.5–4 s per full-screen 1080×2400 image (depends on content/PSM); use it as a fallback when the accessibility tree lacks text (WebView, canvas, Flutter, games, FLAG_SECURE pages with screenshots).
+- Other OCR options: ML Kit bundled Chinese/Latin (best speed/accuracy, but needs an APK/Android context + native libs, Mika's approach), PaddleOCR/RapidOCR ONNX (good Chinese accuracy, heavier runtime), cloud/vision LLM (network + cost).
 
 ## Lock screen / screen off behavior
 
