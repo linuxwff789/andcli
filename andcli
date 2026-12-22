@@ -1,0 +1,244 @@
+#!/data/data/com.termux/files/usr/bin/env python3
+"""andcli — AI-friendly Android UI automation CLI (Mika-style, no uiautomator dump).
+
+Daemon: app_process (uid 2000) holding a persistent UiAutomation connection.
+Transport: 127.0.0.1:17891, one JSON request line / one JSON response line.
+"""
+import json, os, socket, subprocess, sys, time
+
+HOST, PORT = "127.0.0.1", 17891
+TMP = "/data/local/tmp/andcli"
+def find_dex():
+    cands = [os.environ.get("ANDCLI_DEX"),
+             os.path.join(os.path.dirname(os.path.abspath(__file__)), "classes.dex"),
+             os.path.expanduser("~/.local/share/andcli/classes.dex"),
+             os.path.expanduser("~/dev/andcli/build/classes.dex")]
+    for c in cands:
+        if c and os.path.exists(c):
+            return c
+    return cands[-1]
+DEX = find_dex()
+SHOT = TMP + "/shot.png"
+
+
+def call(req, timeout=30.0):
+    s = socket.create_connection((HOST, PORT), timeout=timeout)
+    s.settimeout(timeout)
+    try:
+        s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        s.close()
+    if not data.strip():
+        raise RuntimeError("empty response from daemon")
+    return json.loads(data.decode())
+
+
+def su(cmd, timeout=30):
+    return subprocess.run(["su", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+
+
+def ping():
+    try:
+        return call({"cmd": "ping"}, timeout=2.0)
+    except Exception:
+        return None
+
+
+def deploy():
+    if not os.path.exists(DEX):
+        sys.exit("missing %s — run ~/dev/andcli/build.sh" % DEX)
+    r = su("mkdir -p %s && chmod 777 %s && cp %s %s/classes.dex && chmod 644 %s/classes.dex" % (TMP, TMP, DEX, TMP, TMP))
+    if r.returncode != 0:
+        sys.exit("deploy failed: " + (r.stderr or r.stdout))
+    script = """#!/system/bin/sh
+cd %s
+export CLASSPATH=%s/classes.dex
+nohup /system/bin/app_process /system/bin com.andcli.UiDaemon >> %s/daemon.log 2>&1 &
+echo $! > %s/daemon.pid
+""" % (TMP, TMP, TMP, TMP)
+    subprocess.run(["su", "-c", "cat > %s/start.sh" % TMP], input=script, text=True, check=True)
+    su("chmod 755 %s/start.sh" % TMP)
+
+
+def start():
+    if ping():
+        print(json.dumps({"ok": True, "daemon": "already_running"}, ensure_ascii=False))
+        return
+    deploy()
+    su('su 2000 -c "sh %s/start.sh"' % TMP)
+    for _ in range(100):
+        time.sleep(0.1)
+        if ping():
+            print(json.dumps({"ok": True, "daemon": "started"}, ensure_ascii=False))
+            return
+    log = su("tail -30 %s/daemon.log 2>/dev/null" % TMP).stdout
+    print(json.dumps({"ok": False, "error": "daemon failed to start", "log": log}, ensure_ascii=False))
+    sys.exit(1)
+
+
+def stop():
+    try:
+        call({"cmd": "stop"}, timeout=3)
+    except Exception:
+        pass
+    su("kill $(cat %s/daemon.pid) 2>/dev/null" % TMP)
+    print(json.dumps({"ok": True, "daemon": "stopped"}, ensure_ascii=False))
+
+
+def out(obj, pretty=False):
+    print(json.dumps(obj, ensure_ascii=False, indent=2 if pretty else None))
+    if not obj.get("ok", False):
+        sys.exit(1)
+
+
+def parse_flags(args):
+    pos, opts = [], {}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--"):
+            k = a[2:]
+            if i + 1 < len(args) and not args[i + 1].startswith("--"):
+                v = args[i + 1]; i += 2
+            else:
+                v = True; i += 1
+            opts[k] = v
+        else:
+            pos.append(a); i += 1
+    return pos, opts
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__)
+        print("""commands:
+  start | stop | status | info
+  observe [--max N] [--texts] [--pretty]
+  find <text> [--max N]
+  tap <x> <y> | tap @eN [--hold MS]
+  swipe <x1> <y1> <x2> <y2> [--ms MS]
+  key <back|home|recents|enter|tab|delete|esc|up|down|left|right|space|paste|wakeup|sleep|CODE>
+  text <string> [--ref @eN]
+  launch <package>
+  wait --change | --text S | --gone S | --idle [--timeout MS] [--quiet MS]
+  screenshot [path]
+  sh <cmdline>
+  bench""")
+        return
+    cmd = sys.argv[1]
+    pos, opts = parse_flags(sys.argv[2:])
+    pretty = bool(opts.get("pretty"))
+
+    if cmd == "start":
+        start(); return
+    if cmd == "stop":
+        stop(); return
+    if cmd == "status":
+        p = ping()
+        out(p if p else {"ok": False, "daemon": "not_running"})
+        return
+
+    if not ping():
+        start()
+
+    if cmd == "observe":
+        req = {"cmd": "observe"}
+        if "max" in opts: req["max"] = int(opts["max"])
+        if opts.get("texts"): req["texts"] = True
+        out(call(req), pretty)
+    elif cmd == "find":
+        if not pos:
+            out({"ok": False, "error": "usage: andcli find <text>"})
+        needle = pos[0].lower()
+        r = call({"cmd": "observe", "max": int(opts.get("max", 400))})
+        if not r.get("ok"):
+            out(r, pretty)
+        hits = [e for e in r.get("elements", [])
+                if needle in (e.get("text", "") + " " + e.get("desc", "") + " " + e.get("id", "")).lower()]
+        out({"ok": True, "cmd": "find", "query": pos[0], "count": len(hits),
+             "snapshot": r.get("snapshot"), "focus": r.get("focus"), "elements": hits,
+             "timing": r.get("timing")}, pretty)
+    elif cmd == "tap":
+        if not pos:
+            out({"ok": False, "error": "usage: andcli tap <x> <y> | @eN"})
+        if pos[0].startswith("@"):
+            req = {"cmd": "tap", "ref": pos[0]}
+        else:
+            if len(pos) < 2:
+                out({"ok": False, "error": "usage: andcli tap <x> <y>"})
+            req = {"cmd": "tap", "x": int(pos[0]), "y": int(pos[1])}
+        if "hold" in opts: req["hold"] = int(opts["hold"])
+        out(call(req), pretty)
+    elif cmd == "swipe":
+        if len(pos) < 4:
+            out({"ok": False, "error": "usage: andcli swipe x1 y1 x2 y2 [--ms MS]"})
+        req = {"cmd": "swipe", "x1": int(pos[0]), "y1": int(pos[1]), "x2": int(pos[2]), "y2": int(pos[3])}
+        if "ms" in opts: req["ms"] = int(opts["ms"])
+        out(call(req), pretty)
+    elif cmd == "key":
+        if not pos:
+            out({"ok": False, "error": "usage: andcli key <name|code>"})
+        k = pos[0]
+        req = {"cmd": "key", "code": int(k)} if k.isdigit() else {"cmd": "key", "name": k}
+        out(call(req), pretty)
+    elif cmd == "text":
+        if not pos:
+            out({"ok": False, "error": "usage: andcli text <string> [--ref @eN]"})
+        req = {"cmd": "text", "text": " ".join(pos)}
+        if "ref" in opts: req["ref"] = opts["ref"]
+        out(call(req), pretty)
+    elif cmd == "launch":
+        if not pos:
+            out({"ok": False, "error": "usage: andcli launch <package>"})
+        out(call({"cmd": "launch", "package": pos[0]}, timeout=30), pretty)
+    elif cmd == "wait":
+        req = {"cmd": "wait"}
+        if "change" in opts: req["change"] = True
+        if "text" in opts: req["text"] = opts["text"]
+        if "gone" in opts: req["gone"] = opts["gone"]
+        if "idle" in opts: req["idle"] = True
+        if "timeout" in opts: req["timeout"] = int(opts["timeout"])
+        if "quiet" in opts: req["quiet"] = int(opts["quiet"])
+        if "poll" in opts: req["poll"] = int(opts["poll"])
+        out(call(req, timeout=float(req.get("timeout", 5000)) / 1000 + 5), pretty)
+    elif cmd == "screenshot":
+        req = {"cmd": "screenshot"}
+        path = pos[0] if pos else SHOT
+        if not path.startswith("/data/local/tmp/"):
+            # daemon (uid 2000) writes to tmp; caller copies
+            tmp = SHOT
+            r = call({"cmd": "screenshot", "path": tmp})
+            if r.get("ok"):
+                subprocess.run(["cp", tmp, path], check=False)
+                r["path"] = path
+            out(r, pretty)
+        else:
+            req["path"] = path
+            out(call(req), pretty)
+    elif cmd == "info":
+        out(call({"cmd": "info"}), pretty)
+    elif cmd == "sh":
+        if not pos:
+            out({"ok": False, "error": "usage: andcli sh <cmdline>"})
+        out(call({"cmd": "sh", "cmdline": " ".join(pos)}, timeout=30), pretty)
+    elif cmd == "bench":
+        lat, timings = [], []
+        for _ in range(10):
+            t0 = time.time(); r = call({"cmd": "observe", "max": 250}); lat.append((time.time() - t0) * 1000)
+            timings.append(r.get("timing", {}).get("total_ms", 0))
+        out({"ok": True, "cmd": "bench", "observe_roundtrip_ms": {
+            "min": round(min(lat), 1), "avg": round(sum(lat) / len(lat), 1), "max": round(max(lat), 1)},
+            "daemon_read_ms": {"avg": round(sum(timings) / len(timings), 1)},
+            "elementCount": r.get("elementCount")}, pretty)
+    else:
+        out({"ok": False, "error": "unknown command: " + cmd})
+
+
+if __name__ == "__main__":
+    main()
