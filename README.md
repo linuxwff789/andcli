@@ -270,3 +270,11 @@ App 的「配置向导」打开 **WizardActivity**，整个配对流程在 App �
 - 区分“App 已安装”和“rish 已导出”：装了 Shizuku 但没 rish 时显示暂不可启动及导出方法
 - 检测显示当前用户/空间（user N），多空间下提示当前空间未安装 Shizuku，避免主空间已安装但当前空间看不见
 - 无需 root 导出 rish：直接从 `pm path moe.shizuku.privileged.api` 的 APK 里 `unzip -j ... assets/rish assets/rish_shizuku.dex -d ~`，改 `RISH_APPLICATION_ID=com.termux`，`chmod 400 ~/rish_shizuku.dex`
+
+## v0.17.5: 真正的 App 侧 Shizuku（权限给 andcli，不再依赖 rish/私有目录）
+
+- App 集成 Shizuku SDK（`dev.rikka.shizuku:api/provider 13.1.5` + `ShizukuProvider`），App 自己作为 Shizuku 客户端
+- 设置页新增「Shizuku 授权并启动 daemon（App 直接调用）」按钮：运行时弹「要允许 andcli 使用 Shizuku 吗？」，授权后通过 `IShizukuService.newProcess` 以 shell 启动 daemon；不再需要 rish，也不需要把文件复制到任何 App 私有目录
+- 状态卡显示 Shizuku 服务版本、本 App 授权状态、Shizuku 模式可用性；Termux 的 rish 仅作为 CLI 可选启动路径单独显示
+- 修复 Shizuku newProcess 环境：环境参数传 null 继承服务器完整环境（否则子进程启动后立即退出）
+- 实测（Shizuku 服务由 shell uid 2000 启动，模拟无线调试无 root）：App 授权后用 Shizuku 启动 daemon，daemon `uid=2000`、`u:r:shell:s0`、`ppid=1` 常驻；CLI `ANDCLI_NO_SU=1 ANDCLI_CONTROL=shizuku` 完成 info / vdisplay / launch / observe / screenshot / tap-text

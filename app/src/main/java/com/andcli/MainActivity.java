@@ -26,6 +26,7 @@ import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import rikka.shizuku.Shizuku;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -49,6 +50,21 @@ public class MainActivity extends Activity {
     TextView detectView;
     TextView envSummary;
 
+    final Shizuku.OnRequestPermissionResultListener shizukuPermListener = new Shizuku.OnRequestPermissionResultListener() {
+        @Override public void onRequestPermissionResult(final int requestCode, final int grantResult) {
+            if (requestCode != ShizukuControl.REQUEST_CODE) return;
+            runOnUiThread(new Runnable() { @Override public void run() {
+                if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                    Toast.makeText(MainActivity.this, "Shizuku 已授权，开始启动 daemon…", Toast.LENGTH_SHORT).show();
+                    startShizukuDaemon();
+                } else {
+                    Toast.makeText(MainActivity.this, "Shizuku 授权被拒绝", Toast.LENGTH_SHORT).show();
+                }
+            }});
+        }
+    };
+
+    void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
     int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
     TextView tv(String s, float sp) {
@@ -62,12 +78,18 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        try { Shizuku.addRequestPermissionResultListener(shizukuPermListener); } catch (Throwable ignored) {}
         buildUi();
         loadFields();
         Intent i = new Intent(this, OcrService.class);
         if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
         refreshStatus();
         detectEnvironment();
+    }
+
+    @Override protected void onDestroy() {
+        try { Shizuku.removeRequestPermissionResultListener(shizukuPermListener); } catch (Throwable ignored) {}
+        super.onDestroy();
     }
 
     @Override protected void onResume() {
@@ -110,7 +132,7 @@ public class MainActivity extends Activity {
         TextView hm = tv("免 Root 控制方式（启动 daemon 的方式）", 17);
         hm.setPadding(0, dp(18), 0, 0);
         root.addView(hm);
-        TextView hmNote = tv("Root 模式用 su 切到 shell(2000)；Shizuku 模式通过 rish 以 shell 身份启动；无线调试模式通过 adb shell 启动；保存后会写入 /data/local/tmp/andcli/control 供 andcli CLI 读取。", 12);
+        TextView hmNote = tv("Root 模式用 su 切到 shell(2000)；Shizuku 模式由本 App 直接向 Shizuku 申请授权并通过 Shizuku 服务以 shell(2000) 启动 daemon（不需要 rish，也不用复制文件到任何私有目录）；无线调试模式通过 adb shell 启动。保存后会写入 /data/local/tmp/andcli/control 供 andcli CLI 读取。", 12);
         hmNote.setPadding(0, dp(4), 0, dp(4));
         root.addView(hmNote);
         modeGroup = new RadioGroup(this);
@@ -137,6 +159,13 @@ public class MainActivity extends Activity {
         detectView.setPadding(dp(8), dp(8), dp(8), dp(8));
         detectView.setBackgroundColor(0xFFFAFAFA);
         root.addView(detectView);
+        Button bShizuku = new Button(this);
+        bShizuku.setText("Shizuku 授权并启动 daemon（App 直接调用）");
+        bShizuku.setAllCaps(false);
+        root.addView(bShizuku);
+        bShizuku.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { onShizukuStart(); }
+        });
         bDetect.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { detectEnvironment(true); }
         });
@@ -482,6 +511,46 @@ public class MainActivity extends Activity {
         return "自动（Root / Shizuku / 无线 ADB / shell）";
     }
 
+    void onShizukuStart() {
+        if (!ShizukuControl.serviceAlive()) {
+            new AlertDialog.Builder(this)
+                .setTitle("Shizuku 服务未运行")
+                .setMessage("请先打开 Shizuku App，让服务处于运行状态（无线调试配对或 root 启动），再回来点「Shizuku 授权并启动 daemon」。")
+                .setPositiveButton("知道了", null)
+                .show();
+            return;
+        }
+        if (!ShizukuControl.appGranted()) {
+            toast("正在请求 Shizuku 授权…");
+            try { ShizukuControl.requestPermission(); } catch (Throwable t) { toast("请求 Shizuku 授权失败: " + t); }
+            return;
+        }
+        startShizukuDaemon();
+    }
+
+    void startShizukuDaemon() {
+        toast("正在通过 Shizuku 以 shell 身份启动 daemon…");
+        new Thread(new Runnable() { @Override public void run() {
+            String tok = ShizukuControl.randomToken();
+            boolean ok = false;
+            String err = "";
+            try { ok = ShizukuControl.startDaemon(MainActivity.this, tok); }
+            catch (Throwable t) { err = String.valueOf(t); }
+            final boolean fok = ok;
+            final String ferr = err;
+            runOnUiThread(new Runnable() { @Override public void run() {
+                if (fok) {
+                    if (modeGroup != null && rbModeShizuku != null) modeGroup.check(rbModeShizuku.getId());
+                    updateSummary();
+                    Toast.makeText(MainActivity.this, "Shizuku 启动 daemon 成功（uid 2000），控制模式=shizuku", Toast.LENGTH_LONG).show();
+                } else {
+                    Toast.makeText(MainActivity.this, "Shizuku 启动 daemon 失败" + (ferr.isEmpty() ? "" : ": " + ferr), Toast.LENGTH_LONG).show();
+                }
+                detectEnvironment(false);
+            }});
+        }}).start();
+    }
+
     void detectEnvironment() { detectEnvironment(false); }
 
     void detectEnvironment(final boolean showDialog) {
@@ -516,6 +585,9 @@ public class MainActivity extends Activity {
                         shizuku = true;
                         shizukuVer = pi.versionName == null ? "" : pi.versionName;
                     } catch (Throwable ignored) {}
+                    boolean shizukuSvc = ShizukuControl.serviceAlive();
+                    int shizukuSvcVer = ShizukuControl.serviceVersion();
+                    boolean shizukuGranted = ShizukuControl.appGranted();
                     String rish = "";
                     for (String p : new String[]{
                         "/data/local/tmp/rish", "/data/local/tmp/shizuku/rish",
@@ -603,10 +675,11 @@ public class MainActivity extends Activity {
                             else if (!wifiConnected) why = "未连接 WLAN";
                             else why = "无线调试已开启但 daemon 未运行；在 Termux 执行 andcli start --via adb，或用配置向导重新配对";
                         } else if ("shizuku".equals(effective) || "shizuku".equals(selected)) {
-                            boolean rishOk = !rish.isEmpty() || !cliRish.isEmpty();
-                            if (shizuku) why = rishOk ? "已有 rish，但 daemon 未运行" : "Shizuku App 已安装，但未找到 rish（需导出 rish 到 ~/rish）";
-                            else if (myUser != 0) why = "当前空间（user " + myUser + "）未安装 Shizuku App；Shizuku 不跨空间可用，请回主空间打开 andcli 或在当前空间也安装";
-                            else why = "Shizuku App 未安装";
+                            if (!shizuku) why = myUser != 0 ? "当前空间（user " + myUser + "）未安装 Shizuku App；Shizuku 不跨空间可用"
+                                : "Shizuku App 未安装";
+                            else if (!shizukuSvc) why = "Shizuku 服务未运行/未连接：打开 Shizuku App 启动服务后再点「Shizuku 授权并启动 daemon」";
+                            else if (!shizukuGranted) why = "Shizuku 服务运行中，但本 App 未授权：点「Shizuku 授权并启动 daemon」";
+                            else why = "本 App 已获 Shizuku 授权，但 daemon 未运行：点「Shizuku 授权并启动 daemon」";
                         } else if ("root".equals(effective) || "root".equals(selected)) {
                             why = suPath.isEmpty() ? "未找到 su（App 沙箱检测）" : "找到 su，但 daemon 未运行；执行 andcli start --via root";
                         } else if ("shell".equals(effective) || "shell".equals(selected)) {
@@ -629,13 +702,16 @@ public class MainActivity extends Activity {
                     String rishShown = !rish.isEmpty() ? rish : (cliRish.isEmpty() ? "" : cliRish + "（CLI 检测）");
                     card.append("Shizuku App：").append(shizuku ? "✅ 已安装" + (shizukuVer.isEmpty() ? "" : " v" + shizukuVer)
                             : (myUser != 0 ? "❌ 当前空间（user " + myUser + "）未安装" : "❌ 未安装"))
-                        .append(" · rish：").append(rishShown.isEmpty() ? "❌ 未找到" : "✅ " + rishShown).append("\n");
+                        .append(" · 服务：").append(shizukuSvc ? "✅ 运行中" + (shizukuSvcVer > 0 ? " v" + shizukuSvcVer : "") : "❌ 未运行/未连接")
+                        .append(" · 本 App 权限：").append(shizukuGranted ? "✅ 已授权" : "❌ 未授权").append("\n");
                     String shizukuModeText;
                     if (!shizuku) shizukuModeText = "❌ Shizuku 模式不可用 — App 未安装"
                         + (myUser != 0 ? "在当前空间 user " + myUser : "");
-                    else if (!rishOk) shizukuModeText = "⚠️ Shizuku 模式暂不可启动 — App 已安装，但未找到 rish（打开 Shizuku →「在终端应用中使用 Shizuku」导出 rish 到 ~/rish，chmod +x 后运行 ~/rish -c id 验证）";
-                    else shizukuModeText = "✅ Shizuku 模式条件已满足 — App 已安装且已有 rish（确保 Shizuku 服务正在运行）";
+                    else if (!shizukuSvc) shizukuModeText = "⚠️ 服务未运行/未连接 — 先打开 Shizuku App 启动服务，再回来点「Shizuku 授权并启动 daemon」";
+                    else if (!shizukuGranted) shizukuModeText = "⚠️ 服务在运行，但本 App 未授权 — 点「Shizuku 授权并启动 daemon」申请授权";
+                    else shizukuModeText = "✅ 可用 — 本 App 已获 Shizuku 授权，可直接以 shell(2000) 启动 daemon（无需 rish）";
                     card.append("Shizuku 模式：").append(shizukuModeText).append("\n");
+                    card.append("CLI rish（可选，Termux 用）：").append(rishShown.isEmpty() ? "未找到（不影响本 App 的 Shizuku 授权启动）" : rishShown).append("\n");
                     card.append("无线调试：").append(wifi == 1 ? "已开启" : (wifi == 0 ? "未开启" : "未知"))
                         .append(" · WLAN：").append(wifiConnected ? "已连接" : "未连接")
                         .append(" · 开发者选项：").append(dev ? "已开启" : "未开启").append("\n");
@@ -652,7 +728,9 @@ public class MainActivity extends Activity {
                     detail.append("Root/su(本机): ").append(suPath.isEmpty() ? "App 沙箱无法访问 su（以 CLI 检测为准）" : "找到 " + suPath).append("\n");
                     detail.append("Shizuku: ").append(shizuku ? "App 已安装" + (shizukuVer.isEmpty() ? "" : " v" + shizukuVer)
                             : ("App 未安装" + (myUser != 0 ? "（当前空间 user " + myUser + "）" : "")))
-                        .append("；rish: ").append(!rish.isEmpty() ? rish : (cliRish.isEmpty() ? "未找到（Shizuku App 与 rish 是两件事：装了 App 仍需在「在终端应用中使用 Shizuku」中导出 rish 到 ~/rish，并用 ~/rish -c id 验证）" : cliRish + "（CLI 检测）")).append("\n");
+                        .append("；服务: ").append(shizukuSvc ? "运行中" + (shizukuSvcVer > 0 ? " v" + shizukuSvcVer : "") : "未运行/未连接")
+                        .append("；本 App 授权: ").append(shizukuGranted ? "已授权" : "未授权").append("\n");
+                    detail.append("Shizuku rish（Termux CLI 可选）: ").append(!rish.isEmpty() ? rish : (cliRish.isEmpty() ? "未找到（仅 CLI 用 rish 启动时需要；本 App 的 Shizuku 模式不需要）" : cliRish + "（CLI 检测）")).append("\n");
                     detail.append("开发者选项: ").append(dev ? "已开启" : "未开启")
                         .append(" · 无线调试: ").append(wifi == 1 ? "已开启" : (wifi == 0 ? "未开启" : "未知"))
                         .append(" · WLAN: ").append(wifiConnected ? "已连接" : "未连接")
