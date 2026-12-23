@@ -494,6 +494,7 @@ public class MainActivity extends Activity {
                 String summaryLine;
                 try {
                     int uid = android.os.Process.myUid();
+                    int myUser = uid / 100000;
                     String selected = selectedControlMode();
                     String saved = prefs.getString("control_mode", "auto");
                     String cf = readSmallFile("/data/local/tmp/andcli/control");
@@ -557,6 +558,7 @@ public class MainActivity extends Activity {
 
                     String cliResolved = "";
                     String cliRec = "";
+                    String cliRish = "";
                     StringBuilder cliExtra = new StringBuilder();
                     try {
                         String cs = readSmallFile("/data/local/tmp/andcli/control_status.json");
@@ -564,6 +566,7 @@ public class MainActivity extends Activity {
                             JSONObject cj = new JSONObject(cs);
                             cliResolved = cj.optString("resolved", "");
                             cliRec = cj.optString("recommended", "");
+                            cliRish = cj.optString("rish", "");
                             cliExtra.append("CLI 检测(andcli control): resolved=").append(cliResolved.isEmpty() ? "无" : cliResolved)
                                 .append(" · su=").append(cj.optBoolean("su", false))
                                 .append(" · rish=").append(cj.optString("rish", "").isEmpty() ? "无" : cj.optString("rish", ""))
@@ -574,7 +577,12 @@ public class MainActivity extends Activity {
                                 cliExtra.append("提示：");
                                 for (int i = 0; i < hs.length() && i < 3; i++) {
                                     if (i > 0) cliExtra.append("；");
-                                    cliExtra.append(hs.optString(i));
+                                    String hint = hs.optString(i);
+                                    if (hint.startsWith("shizuku:") && shizuku) {
+                                        hint = "shizuku: Shizuku App 已安装" + (shizukuVer.isEmpty() ? "" : " v" + shizukuVer)
+                                            + "，但 CLI 未在 ~/rish 或 PATH 找到 rish；请导出 rish 并运行 ~/rish -c id 验证";
+                                    }
+                                    cliExtra.append(hint);
                                 }
                                 cliExtra.append("\n");
                             }
@@ -595,8 +603,10 @@ public class MainActivity extends Activity {
                             else if (!wifiConnected) why = "未连接 WLAN";
                             else why = "无线调试已开启但 daemon 未运行；在 Termux 执行 andcli start --via adb，或用配置向导重新配对";
                         } else if ("shizuku".equals(effective) || "shizuku".equals(selected)) {
-                            why = shizuku ? (rish.isEmpty() ? "Shizuku App 已安装，但未找到 rish" : "已有 rish，但 daemon 未运行")
-                                : "Shizuku App 未安装";
+                            boolean rishOk = !rish.isEmpty() || !cliRish.isEmpty();
+                            if (shizuku) why = rishOk ? "已有 rish，但 daemon 未运行" : "Shizuku App 已安装，但未找到 rish（需导出 rish 到 ~/rish）";
+                            else if (myUser != 0) why = "当前空间（user " + myUser + "）未安装 Shizuku App；Shizuku 不跨空间可用，请回主空间打开 andcli 或在当前空间也安装";
+                            else why = "Shizuku App 未安装";
                         } else if ("root".equals(effective) || "root".equals(selected)) {
                             why = suPath.isEmpty() ? "未找到 su（App 沙箱检测）" : "找到 su，但 daemon 未运行；执行 andcli start --via root";
                         } else if ("shell".equals(effective) || "shell".equals(selected)) {
@@ -615,13 +625,24 @@ public class MainActivity extends Activity {
                         .append(online ? " · pid " + dpid + " · uid " + duid : "")
                         .append("\n");
                     card.append("可用性：").append(availability).append("\n");
+                    boolean rishOk = !rish.isEmpty() || !cliRish.isEmpty();
+                    String rishShown = !rish.isEmpty() ? rish : (cliRish.isEmpty() ? "" : cliRish + "（CLI 检测）");
+                    card.append("Shizuku App：").append(shizuku ? "✅ 已安装" + (shizukuVer.isEmpty() ? "" : " v" + shizukuVer)
+                            : (myUser != 0 ? "❌ 当前空间（user " + myUser + "）未安装" : "❌ 未安装"))
+                        .append(" · rish：").append(rishShown.isEmpty() ? "❌ 未找到" : "✅ " + rishShown).append("\n");
+                    String shizukuModeText;
+                    if (!shizuku) shizukuModeText = "❌ Shizuku 模式不可用 — App 未安装"
+                        + (myUser != 0 ? "在当前空间 user " + myUser : "");
+                    else if (!rishOk) shizukuModeText = "⚠️ Shizuku 模式暂不可启动 — App 已安装，但未找到 rish（打开 Shizuku →「在终端应用中使用 Shizuku」导出 rish 到 ~/rish，chmod +x 后运行 ~/rish -c id 验证）";
+                    else shizukuModeText = "✅ Shizuku 模式条件已满足 — App 已安装且已有 rish（确保 Shizuku 服务正在运行）";
+                    card.append("Shizuku 模式：").append(shizukuModeText).append("\n");
                     card.append("无线调试：").append(wifi == 1 ? "已开启" : (wifi == 0 ? "未开启" : "未知"))
                         .append(" · WLAN：").append(wifiConnected ? "已连接" : "未连接")
                         .append(" · 开发者选项：").append(dev ? "已开启" : "未开启").append("\n");
                     card.append("检测时间：").append(now);
                     summaryLine = card.toString();
 
-                    detail.append("App uid: ").append(uid).append("\n");
+                    detail.append("App uid: ").append(uid).append(" · 用户/空间: user ").append(myUser).append("\n");
                     detail.append("当前选择: ").append(selected).append(" · 已保存: ").append(saved)
                         .append(" · control 文件: ").append(cf.isEmpty() ? "未写入" : cf)
                         .append(" · 实际生效: ").append(effective).append("\n");
@@ -629,8 +650,9 @@ public class MainActivity extends Activity {
                         .append("\n");
                     detail.append("可用性: ").append(availability).append("\n");
                     detail.append("Root/su(本机): ").append(suPath.isEmpty() ? "App 沙箱无法访问 su（以 CLI 检测为准）" : "找到 " + suPath).append("\n");
-                    detail.append("Shizuku: ").append(shizuku ? "App 已安装" + (shizukuVer.isEmpty() ? "" : " v" + shizukuVer) : "App 未安装")
-                        .append("；rish: ").append(rish.isEmpty() ? "未找到（打开 Shizuku →「在终端应用中使用 Shizuku」按提示导出 rish，放到 ~/rish 后用 ~/rish -c id 验证）" : rish).append("\n");
+                    detail.append("Shizuku: ").append(shizuku ? "App 已安装" + (shizukuVer.isEmpty() ? "" : " v" + shizukuVer)
+                            : ("App 未安装" + (myUser != 0 ? "（当前空间 user " + myUser + "）" : "")))
+                        .append("；rish: ").append(!rish.isEmpty() ? rish : (cliRish.isEmpty() ? "未找到（Shizuku App 与 rish 是两件事：装了 App 仍需在「在终端应用中使用 Shizuku」中导出 rish 到 ~/rish，并用 ~/rish -c id 验证）" : cliRish + "（CLI 检测）")).append("\n");
                     detail.append("开发者选项: ").append(dev ? "已开启" : "未开启")
                         .append(" · 无线调试: ").append(wifi == 1 ? "已开启" : (wifi == 0 ? "未开启" : "未知"))
                         .append(" · WLAN: ").append(wifiConnected ? "已连接" : "未连接")

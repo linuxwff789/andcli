@@ -263,3 +263,10 @@ App 的「配置向导」打开 **WizardActivity**，整个配对流程在 App �
 
 - Android 11+ 包可见性限制导致 `getPackageInfo("moe.shizuku.privileged.api")` 永远抛 NameNotFoundException；manifest 增加 `<queries><package android:name="moe.shizuku.privileged.api" /></queries>`
 - 环境检测显示 Shizuku 版本号（如 v13.6.0.r1086.2650830c），并补充常见 rish 路径（含 Shizuku Android/data 目录）；未找到 rish 时提示在 Shizuku 的「在终端应用中使用 Shizuku」中导出并放到 `~/rish`，用 `~/rish -c id` 验证
+
+## v0.17.4: Shizuku 状态置顶 + rish 路径合并 CLI 检测 + 当前空间说明
+
+- 顶部状态卡片增加 Shizuku App 安装状态/版本、rish 路径（App 可见路径或 CLI 检测到 ~/rish）、Shizuku 模式可用性结论
+- 区分“App 已安装”和“rish 已导出”：装了 Shizuku 但没 rish 时显示暂不可启动及导出方法
+- 检测显示当前用户/空间（user N），多空间下提示当前空间未安装 Shizuku，避免主空间已安装但当前空间看不见
+- 无需 root 导出 rish：直接从 `pm path moe.shizuku.privileged.api` 的 APK 里 `unzip -j ... assets/rish assets/rish_shizuku.dex -d ~`，改 `RISH_APPLICATION_ID=com.termux`，`chmod 400 ~/rish_shizuku.dex`
