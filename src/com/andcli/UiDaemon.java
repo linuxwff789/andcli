@@ -1423,7 +1423,10 @@ public class UiDaemon {
         if (y < 0) y = 0;
         if (op < 30) op = 30;
         if (op > 100) op = 100;
+        String cm = m == null ? "auto" : str(m.get("control_mode"));
+        if (!"root".equals(cm) && !"shizuku".equals(cm) && !"adb".equals(cm) && !"shell".equals(cm)) cm = "auto";
         s.put("close_action", ca);
+        s.put("control_mode", cm);
         s.put("width", w); s.put("x", x); s.put("y", y); s.put("opacity", op);
         return s;
     }
@@ -1432,6 +1435,7 @@ public class UiDaemon {
         Map<String, Object> s = readSettings();
         return "{\"ok\":true,\"cmd\":\"settings\""
             + ",\"close_action\":" + q(str(s.get("close_action")))
+            + ",\"control_mode\":" + q(str(s.get("control_mode")))
             + ",\"width\":" + s.get("width")
             + ",\"x\":" + s.get("x") + ",\"y\":" + s.get("y")
             + ",\"opacity\":" + s.get("opacity") + "}";
@@ -1444,6 +1448,13 @@ public class UiDaemon {
             String ca = str(req.get("close_action"));
             if (!"destroy".equals(ca) && !"stop_app".equals(ca)) ca = "hide";
             j.append("\"close_action\":").append(q(ca));
+            first = false;
+        }
+        if (req.containsKey("control_mode")) {
+            String cm = str(req.get("control_mode"));
+            if (!"root".equals(cm) && !"shizuku".equals(cm) && !"adb".equals(cm) && !"shell".equals(cm)) cm = "auto";
+            if (!first) j.append(",");
+            j.append("\"control_mode\":").append(q(cm));
             first = false;
         }
         String[] keys = new String[]{"width", "x", "y", "opacity"};
@@ -1474,6 +1485,19 @@ public class UiDaemon {
             } catch (Throwable ignored) {}
         }
         if (raw == null || !raw.startsWith("{")) return err("settings_failed", "could not update app settings");
+        try {
+            Map<String, Object> m = parseFlatJson(raw);
+            String cm = str(m.get("control_mode"));
+            if (cm == null) cm = "auto";
+            if (!"root".equals(cm) && !"shizuku".equals(cm) && !"adb".equals(cm) && !"shell".equals(cm)) cm = "auto";
+            File f = new File("/data/local/tmp/andcli/control");
+            File d = f.getParentFile();
+            if (d != null) d.mkdirs();
+            FileOutputStream fos = new FileOutputStream(f, false);
+            fos.write((cm + "\n").getBytes(StandardCharsets.UTF_8));
+            fos.close();
+            try { f.setReadable(true, false); } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
         try { applyOverlaySettingsLive(); } catch (Throwable ignored) {}
         return raw;
     }

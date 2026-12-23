@@ -4,7 +4,7 @@
 Daemon: app_process (uid 2000) holding a persistent UiAutomation connection.
 Transport: 127.0.0.1:17891, one JSON request line / one JSON response line.
 """
-import json, os, socket, subprocess, sys, time
+import base64, json, os, shutil, socket, subprocess, sys, time
 
 HOST, PORT = "127.0.0.1", 17891
 TMP = "/data/local/tmp/andcli"
@@ -23,12 +23,106 @@ DEX = find_dex()
 SHOT = TMP + "/shot.png"
 
 
-NO_SU = os.environ.get("ANDCLI_NO_SU") == "1" or os.geteuid() in (0, 2000)
+CONTROL_FILE = TMP + "/control"
+_CONTROL = None
 
 
-def su(cmd, timeout=30, input_text=None):
-    argv = ["/system/bin/sh", "-c", cmd] if NO_SU else ["su", "-c", cmd]
+def shq(x):
+    return "'" + str(x).replace("'", "'\\''") + "'"
+
+
+def which(name, extra=()):
+    for c in extra:
+        if c and os.path.exists(c) and os.access(c, os.X_OK):
+            return c
+    return shutil.which(name)
+
+
+def rish_cmd():
+    return which("rish", [os.path.expanduser("~/rish"), os.path.expanduser("~/bin/rish"), "/data/local/tmp/rish"])
+
+
+def adb_cmd():
+    return os.environ.get("ANDCLI_ADB") or which("adb")
+
+
+def su_usable():
+    s = which("su")
+    if not s:
+        return False
+    try:
+        r = subprocess.run([s, "-c", "id"], capture_output=True, text=True, timeout=5)
+        return r.returncode == 0 and "uid=0" in r.stdout
+    except Exception:
+        return False
+
+
+def read_control_mode():
+    global _CONTROL
+    if _CONTROL:
+        return _CONTROL
+    m = os.environ.get("ANDCLI_CONTROL", "").strip()
+    if not m:
+        try:
+            m = open(CONTROL_FILE).read().strip()
+        except Exception:
+            pass
+    if m not in ("auto", "root", "shizuku", "adb", "shell"):
+        m = "auto"
+    _CONTROL = m
+    return m
+
+
+def resolve_mode():
+    m = read_control_mode()
+    if m == "auto":
+        if os.environ.get("ANDCLI_NO_SU") == "1" or os.geteuid() == 2000:
+            m = "shell"
+        elif su_usable():
+            m = "root"
+        elif rish_cmd():
+            m = "shizuku"
+        elif adb_cmd():
+            m = "adb"
+        else:
+            raise RuntimeError("no control method available: install Shizuku (rish) or enable wireless ADB, or run inside adb shell; set ANDCLI_CONTROL=root|shizuku|adb|shell")
+    if m == "root" and not su_usable():
+        raise RuntimeError("control=root but su is unavailable")
+    if m == "shizuku" and not rish_cmd():
+        raise RuntimeError("control=shizuku but rish not found (install Shizuku and put rish in ~/rish or PATH)")
+    if m == "adb" and not adb_cmd():
+        raise RuntimeError("control=adb but adb command not found")
+    if m == "shell" and os.geteuid() not in (0, 2000):
+        raise RuntimeError("control=shell requires uid 2000 (run inside adb shell, rish, or with su 2000)")
+    return m
+
+
+def run_ctl(cmd, timeout=30, input_text=None):
+    m = resolve_mode()
+    if m == "root":
+        argv = ["su", "-c", cmd]
+    elif m == "shell":
+        argv = ["/system/bin/sh", "-c", cmd]
+    elif m == "shizuku":
+        argv = [rish_cmd(), "-c", cmd]
+    else:
+        argv = [adb_cmd()]
+        serial = os.environ.get("ANDCLI_ADB_SERIAL")
+        if serial:
+            argv += ["-s", serial]
+        argv += ["shell", cmd]
     return subprocess.run(argv, input=input_text, capture_output=True, text=True, timeout=timeout)
+
+
+def write_remote_bytes(path, data, mode=0o644):
+    b64 = base64.b64encode(data).decode()
+    cmd = "rm -f %s 2>/dev/null; printf '%%s' '%s' | /system/bin/base64 -d > %s && chmod %o %s" % (
+        shq(path), b64, shq(path), mode, shq(path))
+    return run_ctl(cmd)
+
+
+def write_remote_text(path, text, mode=0o644):
+    return write_remote_bytes(path, text.encode("utf-8"), mode)
 
 
 def get_token(force=False):
@@ -42,7 +136,7 @@ def get_token(force=False):
         pass
     if not t or force:
         try:
-            t = su("cat %s 2>/dev/null" % TOKEN_FILE).stdout.strip() or t
+            t = run_ctl("cat %s 2>/dev/null" % shq(TOKEN_FILE)).stdout.strip() or t
         except Exception:
             pass
     if t:
@@ -68,7 +162,7 @@ def ensure_token_file():
     except Exception:
         pass
     if cur != t:
-        su("mkdir -p %s && printf '%%s' '%s' > %s && chmod 644 %s" % (TMP, t, TOKEN_FILE, TOKEN_FILE))
+        write_remote_text(TOKEN_FILE, t, 0o644)
     global _TOKEN
     _TOKEN = t
 
@@ -114,24 +208,27 @@ def ping():
 
 
 def apk_path():
-    r = su("pm path com.andcli 2>/dev/null")
+    try:
+        r = run_ctl("pm path com.andcli 2>/dev/null")
+    except Exception:
+        return None
     for line in r.stdout.splitlines():
         if line.startswith("package:"):
             p = line.split(":", 1)[1].strip()
-            if p and su("test -r %s && echo ok" % p).stdout.strip() == "ok":
+            if p and run_ctl("test -r %s && echo ok" % shq(p)).stdout.strip() == "ok":
                 return p
     return None
 
 
 def deploy():
-    su("mkdir -p %s && chmod 777 %s" % (TMP, TMP))
+    run_ctl("mkdir -p %s && chmod 777 %s 2>/dev/null || true" % (TMP, TMP))
     apk = None if os.environ.get("ANDCLI_USE_DEX") == "1" else apk_path()
     if apk:
         classpath = apk
     else:
         if not os.path.exists(DEX):
             sys.exit("missing %s — run ~/dev/andcli/build.sh or install the andcli APK" % DEX)
-        r = su("cp %s %s/classes.dex && chmod 644 %s/classes.dex" % (DEX, TMP, TMP))
+        r = write_remote_bytes(TMP + "/classes.dex", open(DEX, "rb").read(), 0o644)
         if r.returncode != 0:
             sys.exit("deploy failed: " + (r.stderr or r.stdout))
         classpath = TMP + "/classes.dex"
@@ -141,28 +238,39 @@ export CLASSPATH=%s
 nohup /system/bin/app_process /system/bin com.andcli.UiDaemon >> %s/daemon.log 2>&1 &
 echo $! > %s/daemon.pid
 """ % (TMP, classpath, TMP, TMP)
-    if su("cat > %s/start.sh" % TMP, input_text=script).returncode != 0:
-        sys.exit("cannot write start.sh")
-    su("chmod 755 %s/start.sh" % TMP)
+    r = write_remote_text(TMP + "/start.sh", script, 0o755)
+    if r.returncode != 0:
+        sys.exit("cannot write start.sh: " + (r.stderr or r.stdout))
 
 
-def start():
+def start(mode_override=None):
+    global _CONTROL
+    if mode_override:
+        _CONTROL = mode_override
     if ping():
         print(json.dumps({"ok": True, "daemon": "already_running"}, ensure_ascii=False))
         return
+    try:
+        mode = resolve_mode()
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        sys.exit(1)
     ensure_token_file()
     deploy()
-    if os.geteuid() == 2000:
-        subprocess.run(["/system/bin/sh", TMP + "/start.sh"], capture_output=True, text=True)
+    if mode == "root":
+        run_ctl('su 2000 -c "sh %s/start.sh"' % TMP)
     else:
-        su('su 2000 -c "sh %s/start.sh"' % TMP)
+        run_ctl("sh %s/start.sh" % TMP)
     for _ in range(100):
         time.sleep(0.1)
         if ping():
-            print(json.dumps({"ok": True, "daemon": "started"}, ensure_ascii=False))
+            print(json.dumps({"ok": True, "daemon": "started", "control": mode}, ensure_ascii=False))
             return
-    log = su("tail -30 %s/daemon.log 2>/dev/null" % TMP).stdout
-    print(json.dumps({"ok": False, "error": "daemon failed to start", "log": log}, ensure_ascii=False))
+    try:
+        log = run_ctl("tail -30 %s/daemon.log 2>/dev/null" % TMP).stdout
+    except Exception:
+        log = ""
+    print(json.dumps({"ok": False, "error": "daemon failed to start", "control": mode, "log": log}, ensure_ascii=False))
     sys.exit(1)
 
 
@@ -171,7 +279,10 @@ def stop():
         call({"cmd": "stop"}, timeout=3)
     except Exception:
         pass
-    su("kill $(cat %s/daemon.pid) 2>/dev/null" % TMP)
+    try:
+        run_ctl("kill $(cat %s/daemon.pid) 2>/dev/null" % TMP)
+    except Exception:
+        pass
     print(json.dumps({"ok": True, "daemon": "stopped"}, ensure_ascii=False))
 
 
@@ -235,7 +346,8 @@ def main():
   vdisplay destroy [id] | vdisplay list
   overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
   overlay hide | overlay status
-  settings [set close_action=hide|destroy|stop_app width=300 x=30 y=260 opacity=100]
+  settings [set close_action=hide|destroy|stop_app control_mode=auto|root|shizuku|adb|shell width=300 x=30 y=260 opacity=100]
+  control | start [--via auto|root|shizuku|adb|shell]
   do '<json array>' [--file PATH] [--continue]
   keepawake on | off | auto | status
   ocr [--display N] [--lang chi_sim+eng] [--psm 6] [--min-conf 30] [--text-only]
@@ -249,12 +361,23 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
     pretty = bool(opts.get("pretty"))
 
     if cmd == "start":
-        start(); return
+        start(opts.get("via") or opts.get("control")); return
     if cmd == "stop":
         stop(); return
     if cmd == "status":
         p = ping()
         out(p if p else {"ok": False, "daemon": "not_running"})
+        return
+
+    if cmd == "control":
+        try:
+            mode = resolve_mode()
+            info = {"ok": True, "cmd": "control", "configured": read_control_mode(), "resolved": mode,
+                    "su": bool(su_usable()), "rish": rish_cmd() or "", "adb": adb_cmd() or "", "uid": os.geteuid()}
+        except Exception as e:
+            info = {"ok": False, "cmd": "control", "configured": read_control_mode(), "error": str(e),
+                    "su": bool(su_usable()), "rish": rish_cmd() or "", "adb": adb_cmd() or "", "uid": os.geteuid()}
+        out(info, pretty)
         return
 
     if not ping():
@@ -323,8 +446,8 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
                 if "=" in item:
                     k, v = item.split("=", 1)
                     k = k.replace("-", "_")
-                    if k in ("close_action", "width", "x", "y", "opacity"):
-                        req[k] = int(v) if k != "close_action" else v
+                    if k in ("close_action", "control_mode", "width", "x", "y", "opacity"):
+                        req[k] = int(v) if k in ("width", "x", "y", "opacity") else v
             if len(req) == 1:
                 out({"ok": False, "error": "usage: andcli settings set close_action=hide|destroy|stop_app width=300 x=30 y=260 opacity=100"})
             else:

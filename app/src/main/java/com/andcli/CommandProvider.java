@@ -74,11 +74,28 @@ public class CommandProvider extends ContentProvider {
         int x = clamp(p.getInt("x", 30), 0, 2400, 30);
         int y = clamp(p.getInt("y", 260), 0, 2400, 260);
         int opacity = clamp(p.getInt("opacity", 100), 30, 100, 100);
+        String cm = p.getString("control_mode", "auto");
+        if (!"root".equals(cm) && !"shizuku".equals(cm) && !"adb".equals(cm) && !"shell".equals(cm)) cm = "auto";
         return "{\"ok\":true,\"cmd\":\"settings\""
             + ",\"close_action\":\"" + esc(action) + "\""
+            + ",\"control_mode\":\"" + esc(cm) + "\""
             + ",\"width\":" + width
             + ",\"x\":" + x + ",\"y\":" + y
             + ",\"opacity\":" + opacity + "}";
+    }
+
+    static void exportControlMode(Context c) {
+        try {
+            String cm = prefs(c).getString("control_mode", "auto");
+            if (!"root".equals(cm) && !"shizuku".equals(cm) && !"adb".equals(cm) && !"shell".equals(cm)) cm = "auto";
+            File f = new File("/data/local/tmp/andcli/control");
+            File d = f.getParentFile();
+            if (d != null && !d.exists()) d.mkdirs();
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(f, false);
+            fos.write((cm + "\n").getBytes(StandardCharsets.UTF_8));
+            fos.close();
+            try { f.setReadable(true, false); } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -116,7 +133,13 @@ public class CommandProvider extends ContentProvider {
                 if (j.has("x")) e.putInt("x", clamp(j.optInt("x", 30), 0, 2400, 30));
                 if (j.has("y")) e.putInt("y", clamp(j.optInt("y", 260), 0, 2400, 260));
                 if (j.has("opacity")) e.putInt("opacity", clamp(j.optInt("opacity", 100), 30, 100, 100));
+                if (j.has("control_mode")) {
+                    String cm = j.optString("control_mode", "auto");
+                    if (!"root".equals(cm) && !"shizuku".equals(cm) && !"adb".equals(cm) && !"shell".equals(cm)) cm = "auto";
+                    e.putString("control_mode", cm);
+                }
                 e.apply();
+                exportControlMode(c);
                 out.putBoolean("ok", true);
                 out.putString("result", settingsJson(c));
             } catch (Throwable t) {

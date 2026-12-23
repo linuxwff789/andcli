@@ -33,6 +33,8 @@ public class MainActivity extends Activity {
     SharedPreferences prefs;
     RadioGroup closeGroup;
     RadioButton rbHide, rbDestroy, rbStop;
+    RadioGroup modeGroup;
+    RadioButton rbModeAuto, rbModeRoot, rbModeShizuku, rbModeAdb, rbModeShell;
     EditText etWidth, etX, etY, etOpacity;
     TextView summary;
     TextView statusView;
@@ -76,6 +78,26 @@ public class MainActivity extends Activity {
         closeGroup.addView(rbDestroy);
         closeGroup.addView(rbStop);
         root.addView(closeGroup);
+
+        TextView hm = tv("免 Root 控制方式（启动 daemon 的方式）", 17);
+        hm.setPadding(0, dp(18), 0, 0);
+        root.addView(hm);
+        TextView hmNote = tv("Root 模式用 su 切到 shell(2000)；Shizuku 模式通过 rish 以 shell 身份启动；无线调试模式通过 adb shell 启动；保存后会写入 /data/local/tmp/andcli/control 供 andcli CLI 读取。", 12);
+        hmNote.setPadding(0, dp(4), 0, dp(4));
+        root.addView(hmNote);
+        modeGroup = new RadioGroup(this);
+        modeGroup.setOrientation(RadioGroup.VERTICAL);
+        rbModeAuto = mkRadio("自动（优先 Root，其次 Shizuku / 无线 ADB / 当前 shell）", 2001);
+        rbModeRoot = mkRadio("Root（su -> uid 2000）", 2002);
+        rbModeShizuku = mkRadio("Shizuku 免 Root（rish）", 2003);
+        rbModeAdb = mkRadio("无线调试免 Root（adb shell）", 2004);
+        rbModeShell = mkRadio("已处于 shell(uid 2000) 时直接启动", 2005);
+        modeGroup.addView(rbModeAuto);
+        modeGroup.addView(rbModeRoot);
+        modeGroup.addView(rbModeShizuku);
+        modeGroup.addView(rbModeAdb);
+        modeGroup.addView(rbModeShell);
+        root.addView(modeGroup);
 
         TextView h2 = tv("小窗默认显示参数", 17);
         h2.setPadding(0, dp(18), 0, 0);
@@ -145,8 +167,9 @@ public class MainActivity extends Activity {
         });
         reset.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                prefs.edit().putString("close_action", "hide").putInt("width", 300)
-                    .putInt("x", 30).putInt("y", 260).putInt("opacity", 100).commit();
+                prefs.edit().putString("close_action", "hide").putString("control_mode", "auto")
+                    .putInt("width", 300).putInt("x", 30).putInt("y", 260).putInt("opacity", 100).commit();
+                CommandProvider.exportControlMode(MainActivity.this);
                 loadFields();
                 new Thread(new Runnable() {
                     @Override public void run() {
@@ -191,6 +214,12 @@ public class MainActivity extends Activity {
         etX.setText(String.valueOf(prefs.getInt("x", 30)));
         etY.setText(String.valueOf(prefs.getInt("y", 260)));
         etOpacity.setText(String.valueOf(prefs.getInt("opacity", 100)));
+        String cm = prefs.getString("control_mode", "auto");
+        if ("root".equals(cm)) modeGroup.check(rbModeRoot.getId());
+        else if ("shizuku".equals(cm)) modeGroup.check(rbModeShizuku.getId());
+        else if ("adb".equals(cm)) modeGroup.check(rbModeAdb.getId());
+        else if ("shell".equals(cm)) modeGroup.check(rbModeShell.getId());
+        else modeGroup.check(rbModeAuto.getId());
         updateSummary();
     }
 
@@ -215,8 +244,15 @@ public class MainActivity extends Activity {
         int id = closeGroup.getCheckedRadioButtonId();
         if (id == rbDestroy.getId()) a = "destroy";
         else if (id == rbStop.getId()) a = "stop_app";
-        prefs.edit().putString("close_action", a).putInt("width", w)
+        String cm = "auto";
+        int mid = modeGroup.getCheckedRadioButtonId();
+        if (mid == rbModeRoot.getId()) cm = "root";
+        else if (mid == rbModeShizuku.getId()) cm = "shizuku";
+        else if (mid == rbModeAdb.getId()) cm = "adb";
+        else if (mid == rbModeShell.getId()) cm = "shell";
+        prefs.edit().putString("close_action", a).putString("control_mode", cm).putInt("width", w)
             .putInt("x", x).putInt("y", y).putInt("opacity", op).commit();
+        CommandProvider.exportControlMode(this);
         updateSummary();
         Toast.makeText(this, "已保存，已尝试应用到当前小窗", Toast.LENGTH_SHORT).show();
         new Thread(new Runnable() {
@@ -230,7 +266,8 @@ public class MainActivity extends Activity {
     void updateSummary() {
         String a = prefs.getString("close_action", "hide");
         String label = "hide".equals(a) ? "仅关闭小窗" : ("destroy".equals(a) ? "关闭并销毁虚拟屏" : "关闭并停止应用");
-        summary.setText("当前保存：" + label + " · 宽 " + prefs.getInt("width", 300)
+        String cm = prefs.getString("control_mode", "auto");
+        summary.setText("当前保存：" + label + " · 控制 " + cm + " · 宽 " + prefs.getInt("width", 300)
             + "px · 位置 (" + prefs.getInt("x", 30) + "," + prefs.getInt("y", 260)
             + ") · 不透明度 " + prefs.getInt("opacity", 100) + "%");
     }

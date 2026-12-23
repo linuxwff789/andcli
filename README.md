@@ -220,3 +220,20 @@ All commands print a single JSON object; exit code 1 when `ok=false`.
 - Window shutdown hook cleans up overlays/virtual displays on normal daemon exit
 - `andcli do '<json array>'` / `--file` runs a batch of daemon requests; `ANDCLI_NO_SU=1` (or running as uid 2000) skips `su` for shell/adb launches
 
+## Control modes (root / rootless)
+
+App 设置页和 `andcli settings` 都可以配置 `control_mode`：
+
+- `auto`（默认）：root 可用则走 root；否则依次尝试 Shizuku（`rish`）、无线 ADB（`adb`）、当前 shell
+- `root`：`su -> uid 2000` 启动 daemon
+- `shizuku`：通过 `rish -c ...` 以 shell 身份启动（免 root；需安装 Shizuku 并把 `rish` 放到 `~/rish`/PATH）
+- `adb`：通过 `adb shell ...` 以 shell 身份启动（免 root；需 Termux 安装 android-tools 并 `adb pair/connect`）
+- `shell`：当前已是 uid 2000（adb shell/rish 内）时直接启动
+
+App 保存设置时会写 `/data/local/tmp/andcli/control`；CLI 启动前读取该文件（或 `ANDCLI_CONTROL=...` 覆盖）。查看检测结果：
+
+```sh
+andcli control
+andcli start --via auto|root|shizuku|adb|shell
+```
+
