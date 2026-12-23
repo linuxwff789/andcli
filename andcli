@@ -8,6 +8,8 @@ import json, os, socket, subprocess, sys, time
 
 HOST, PORT = "127.0.0.1", 17891
 TMP = "/data/local/tmp/andcli"
+TOKEN_FILE = TMP + "/token"
+_TOKEN = None
 def find_dex():
     cands = [os.environ.get("ANDCLI_DEX"),
              os.path.join(os.path.dirname(os.path.abspath(__file__)), "classes.dex"),
@@ -21,7 +23,53 @@ DEX = find_dex()
 SHOT = TMP + "/shot.png"
 
 
-def call(req, timeout=30.0):
+def su(cmd, timeout=30):
+    return subprocess.run(["su", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+
+
+def get_token(force=False):
+    global _TOKEN
+    if _TOKEN and not force:
+        return _TOKEN
+    t = ""
+    try:
+        t = open(TOKEN_FILE).read().strip()
+    except Exception:
+        pass
+    if not t or force:
+        try:
+            t = su("cat %s 2>/dev/null" % TOKEN_FILE).stdout.strip() or t
+        except Exception:
+            pass
+    if t:
+        _TOKEN = t
+        try:
+            cdir = os.path.expanduser("~/.cache")
+            os.makedirs(cdir, exist_ok=True)
+            with open(os.path.join(cdir, "andcli_token"), "w") as f:
+                f.write(t)
+            os.chmod(os.path.join(cdir, "andcli_token"), 0o600)
+        except Exception:
+            pass
+    return _TOKEN or ""
+
+
+def ensure_token_file():
+    t = get_token(force=True)
+    if not t:
+        t = os.urandom(16).hex()
+    cur = ""
+    try:
+        cur = open(TOKEN_FILE).read().strip()
+    except Exception:
+        pass
+    if cur != t:
+        su("mkdir -p %s && printf '%%s' '%s' > %s && chmod 644 %s" % (TMP, t, TOKEN_FILE, TOKEN_FILE))
+    global _TOKEN
+    _TOKEN = t
+
+
+def _request(req, timeout):
     s = socket.create_connection((HOST, PORT), timeout=timeout)
     s.settimeout(timeout)
     try:
@@ -39,13 +87,24 @@ def call(req, timeout=30.0):
     return json.loads(data.decode())
 
 
-def su(cmd, timeout=30):
-    return subprocess.run(["su", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+def call(req, timeout=30.0):
+    last = None
+    for attempt in (0, 1):
+        r = dict(req)
+        tok = get_token(force=(attempt == 1))
+        if tok:
+            r["token"] = tok
+        resp = _request(r, timeout)
+        last = resp
+        if resp.get("ok") or resp.get("code") != "unauthorized":
+            return resp
+    return last
 
 
 def ping():
     try:
-        return call({"cmd": "ping"}, timeout=2.0)
+        r = call({"cmd": "ping"}, timeout=2.0)
+        return r if r and r.get("ok") else None
     except Exception:
         return None
 
@@ -86,6 +145,7 @@ def start():
     if ping():
         print(json.dumps({"ok": True, "daemon": "already_running"}, ensure_ascii=False))
         return
+    ensure_token_file()
     deploy()
     su('su 2000 -c "sh %s/start.sh"' % TMP)
     for _ in range(100):
@@ -152,7 +212,7 @@ def main():
         print(__doc__)
         print("""commands:
   start | stop | status | info
-  observe [--max N] [--texts] [--pretty]
+  observe [--max N] [--texts] [--depth N] [--filter S] [--pretty]
   find <text> [--max N]
   tap <x> <y> | tap @eN [--hold MS] [--verify] [--wait-change] [--wait-stable]
   tap-text <text> [--display N] [--exact] [--find-timeout MS] [--wait-change] [--wait-stable]
@@ -167,7 +227,7 @@ def main():
   vdisplay destroy [id] | vdisplay list
   overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
   overlay hide | overlay status
-  settings
+  settings [set close_action=hide|destroy|stop_app width=300 x=30 y=260 opacity=100]
   keepawake on | off | auto | status
   ocr [--display N] [--lang chi_sim+eng] [--psm 6] [--min-conf 30] [--text-only]
   stats
@@ -215,7 +275,21 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
         return
 
     if cmd == "settings":
-        out(call({"cmd": "settings"}), pretty)
+        sub = pos[0] if pos else "show"
+        if sub in ("set", "update"):
+            req = {"cmd": "settings_set"}
+            for item in pos[1:]:
+                if "=" in item:
+                    k, v = item.split("=", 1)
+                    k = k.replace("-", "_")
+                    if k in ("close_action", "width", "x", "y", "opacity"):
+                        req[k] = int(v) if k != "close_action" else v
+            if len(req) == 1:
+                out({"ok": False, "error": "usage: andcli settings set close_action=hide|destroy|stop_app width=300 x=30 y=260 opacity=100"})
+            else:
+                out(call(req), pretty)
+        else:
+            out(call({"cmd": "settings"}), pretty)
         return
 
     if cmd == "keepawake":
@@ -255,6 +329,8 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
         req = {"cmd": "observe", "display": disp(opts)}
         if "max" in opts: req["max"] = int(opts["max"])
         if opts.get("texts"): req["texts"] = True
+        if "depth" in opts: req["depth"] = int(opts["depth"])
+        if "filter" in opts: req["filter"] = opts["filter"]
         out(call(req), pretty)
     elif cmd == "find":
         if not pos:

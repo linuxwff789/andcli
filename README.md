@@ -207,3 +207,15 @@ All commands print a single JSON object; exit code 1 when `ok=false`.
 - `tap @eN` resolves against the last `observe` snapshot.
 - `text` uses `ACTION_SET_TEXT` on the focused editable node (or `--ref @eN`), so Chinese/CJK works without an IME; ASCII falls back to injected key events.
 - Requires Android 10+ (API 29+) and shell uid 2000. On rooted devices the CLI starts the daemon with `su -c 'su 2000 -c ...'`.
+
+## v0.14.0 additions
+
+- App settings also include a **小窗控制** panel: daemon status, open / close overlay, destroy virtual display, refresh
+- `andcli settings set close_action=hide|destroy|stop_app width=300 x=30 y=260 opacity=100`
+- `overlay reload` / `overlay_reload` applies opacity + close action to the currently shown overlay live
+- `overlay status` now returns `opacity`, `close_action`, `last_close`
+- Overlay touch: drag to move, bottom-right handle to resize (aspect kept), edges snap, top-right `×` closes instantly
+- `observe --depth N --filter TEXT`; daemon launch returns `app_disabled` for frozen packages
+- Daemon requires token in `/data/local/tmp/andcli/token`; provider is restricted to shell/root/self
+- Window shutdown hook cleans up overlays/virtual displays on normal daemon exit
+

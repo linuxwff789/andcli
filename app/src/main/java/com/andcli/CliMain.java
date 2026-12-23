@@ -125,6 +125,8 @@ public class CliMain {
                 r.put("cmd", "observe");
                 r.put("display", intOpt(opts, "display", 0));
                 if (opts.containsKey("max")) r.put("max", Integer.parseInt(opts.get("max")));
+                if (opts.containsKey("depth")) r.put("depth", Integer.parseInt(opts.get("depth")));
+                if (opts.containsKey("filter")) r.put("filter", opts.get("filter"));
                 if (flags.contains("texts")) r.put("texts", true);
                 return r;
             case "tap":
@@ -242,7 +244,22 @@ public class CliMain {
                 }
                 if ("hide".equals(os)) { r.put("cmd", "overlay_hide"); return r; }
                 if ("status".equals(os)) { r.put("cmd", "overlay_status"); return r; }
+                if ("reload".equals(os)) { r.put("cmd", "overlay_reload"); return r; }
                 return null;
+            case "settings":
+                if (!pos.isEmpty() && ("set".equals(pos.get(0)) || "update".equals(pos.get(0)))) {
+                    r.put("cmd", "settings_set");
+                    for (int i = 1; i < pos.size(); i++) {
+                        String[] kv = pos.get(i).split("=", 2);
+                        if (kv.length != 2) continue;
+                        String k = kv[0].replace('-', '_');
+                        if ("close_action".equals(k)) r.put(k, kv[1]);
+                        else if ("width".equals(k) || "x".equals(k) || "y".equals(k) || "opacity".equals(k)) r.put(k, Integer.parseInt(kv[1]));
+                    }
+                    return r;
+                }
+                r.put("cmd", "settings");
+                return r;
             case "keepawake":
                 r.put("cmd", "keepawake");
                 r.put("action", pos.isEmpty() ? "status" : pos.get(0));
@@ -273,11 +290,17 @@ public class CliMain {
     static String call(String requestJson, int timeoutMs) {
         Socket s = new Socket();
         try {
+            String req = requestJson == null ? "" : requestJson.trim();
+            String tok = CommandProvider.readTokenFile();
+            if (!tok.isEmpty() && req.startsWith("{") && req.endsWith("}")) {
+                String inner = req.substring(1, req.length() - 1).trim();
+                req = "{\"token\":\"" + CommandProvider.esc(tok) + "\"" + (inner.isEmpty() ? "" : "," + inner) + "}";
+            }
             s.connect(new java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT), 3000);
             s.setSoTimeout(timeoutMs);
             s.setTcpNoDelay(true);
             OutputStream os = s.getOutputStream();
-            os.write((requestJson + "\n").getBytes(StandardCharsets.UTF_8));
+            os.write((req + "\n").getBytes(StandardCharsets.UTF_8));
             os.flush();
             BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
             String line = r.readLine();
@@ -308,7 +331,8 @@ public class CliMain {
                 + "usage: CliMain <command> [args] [--display N] [--verify] ...\n"
                 + "commands: observe find tap tap-text swipe key text launch wait screenshot ocr\n"
                 + "  wait --stable | tap/swipe/key/tap-text --wait-stable\n"
-                + "          vdisplay create|destroy|list overlay show|hide|status keepawake\n"
+                + "          vdisplay create|destroy|list overlay show|hide|status|reload keepawake\n"
+                + "          settings [set close_action=... width=300 ...]\n"
                 + "          info stats sh exec '<json>' ping\n"
                 + "examples:\n"
                 + "  CliMain observe --display 6\n"

@@ -16,6 +16,18 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
 public class MainActivity extends Activity {
     static final String PREFS = "andcli_settings";
     SharedPreferences prefs;
@@ -23,6 +35,7 @@ public class MainActivity extends Activity {
     RadioButton rbHide, rbDestroy, rbStop;
     EditText etWidth, etX, etY, etOpacity;
     TextView summary;
+    TextView statusView;
 
     int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
@@ -41,6 +54,7 @@ public class MainActivity extends Activity {
         loadFields();
         Intent i = new Intent(this, OcrService.class);
         if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+        refreshStatus();
     }
 
     void buildUi() {
@@ -93,14 +107,53 @@ public class MainActivity extends Activity {
         foot.setPadding(0, dp(18), 0, 0);
         root.addView(foot);
 
+        TextView h3 = tv("小窗控制", 17);
+        h3.setPadding(0, dp(22), 0, 0);
+        root.addView(h3);
+        statusView = tv("daemon: 检查中…", 13);
+        statusView.setPadding(0, dp(8), 0, dp(8));
+        root.addView(statusView);
+        LinearLayout crow1 = new LinearLayout(this);
+        crow1.setOrientation(LinearLayout.HORIZONTAL);
+        Button bRefresh = new Button(this); bRefresh.setText("刷新状态"); bRefresh.setAllCaps(false);
+        Button bOpen = new Button(this); bOpen.setText("打开小窗"); bOpen.setAllCaps(false);
+        crow1.addView(bRefresh, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        crow1.addView(bOpen, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(crow1);
+        LinearLayout crow2 = new LinearLayout(this);
+        crow2.setOrientation(LinearLayout.HORIZONTAL);
+        Button bClose = new Button(this); bClose.setText("关闭小窗"); bClose.setAllCaps(false);
+        Button bDestroy = new Button(this); bDestroy.setText("销毁虚拟屏"); bDestroy.setAllCaps(false);
+        crow2.addView(bClose, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        crow2.addView(bDestroy, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(crow2);
+        bRefresh.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { refreshStatus(); }
+        });
+        bOpen.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { controlDaemon("open"); }
+        });
+        bClose.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { controlDaemon("close"); }
+        });
+        bDestroy.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { controlDaemon("destroy"); }
+        });
+
         save.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { saveSettings(); }
         });
         reset.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 prefs.edit().putString("close_action", "hide").putInt("width", 300)
-                    .putInt("x", 30).putInt("y", 260).putInt("opacity", 100).apply();
+                    .putInt("x", 30).putInt("y", 260).putInt("opacity", 100).commit();
                 loadFields();
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        daemonCall("{\"cmd\":\"overlay_reload\"}", 3000);
+                        refreshStatus();
+                    }
+                }).start();
                 Toast.makeText(MainActivity.this, "已恢复默认设置", Toast.LENGTH_SHORT).show();
             }
         });
@@ -163,9 +216,15 @@ public class MainActivity extends Activity {
         if (id == rbDestroy.getId()) a = "destroy";
         else if (id == rbStop.getId()) a = "stop_app";
         prefs.edit().putString("close_action", a).putInt("width", w)
-            .putInt("x", x).putInt("y", y).putInt("opacity", op).apply();
+            .putInt("x", x).putInt("y", y).putInt("opacity", op).commit();
         updateSummary();
-        Toast.makeText(this, "已保存，下一次打开小窗生效", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "已保存，已尝试应用到当前小窗", Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                daemonCall("{\"cmd\":\"overlay_reload\"}", 3000);
+                refreshStatus();
+            }
+        }).start();
     }
 
     void updateSummary() {
@@ -174,5 +233,115 @@ public class MainActivity extends Activity {
         summary.setText("当前保存：" + label + " · 宽 " + prefs.getInt("width", 300)
             + "px · 位置 (" + prefs.getInt("x", 30) + "," + prefs.getInt("y", 260)
             + ") · 不透明度 " + prefs.getInt("opacity", 100) + "%");
+    }
+
+    static String readTokenFile() {
+        try {
+            File f = new File("/data/local/tmp/andcli/token");
+            if (!f.exists()) return "";
+            FileInputStream in = new FileInputStream(f);
+            byte[] buf = new byte[(int) Math.min(256, f.length())];
+            int n = in.read(buf);
+            in.close();
+            return n <= 0 ? "" : new String(buf, 0, n, StandardCharsets.UTF_8).trim();
+        } catch (Throwable t) { return ""; }
+    }
+
+    static String daemonCall(String jsonReq, int timeoutMs) {
+        Socket s = new Socket();
+        try {
+            String req = jsonReq.trim();
+            String tok = readTokenFile();
+            if (!tok.isEmpty() && req.startsWith("{") && req.endsWith("}")) {
+                String inner = req.substring(1, req.length() - 1).trim();
+                req = "{\"token\":\"" + CommandProvider.esc(tok) + "\"" + (inner.isEmpty() ? "" : "," + inner) + "}";
+            }
+            s.connect(new java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), 17891), 1800);
+            s.setSoTimeout(timeoutMs);
+            s.setTcpNoDelay(true);
+            OutputStream os = s.getOutputStream();
+            os.write((req + "\n").getBytes(StandardCharsets.UTF_8));
+            os.flush();
+            BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+            String line = r.readLine();
+            return line == null ? "{\"ok\":false,\"error\":\"empty\"}" : line;
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"daemon_not_reachable\"}";
+        } finally {
+            try { s.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    void refreshStatus() {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String text;
+                try {
+                    String ov = daemonCall("{\"cmd\":\"overlay_status\"}", 2500);
+                    String vd = daemonCall("{\"cmd\":\"vdisplay_list\"}", 2500);
+                    JSONObject o = new JSONObject(ov);
+                    if (!o.optBoolean("ok", false)) throw new Exception("offline");
+                    JSONArray arr = new JSONObject(vd).optJSONArray("displays");
+                    StringBuilder ids = new StringBuilder();
+                    if (arr != null) {
+                        for (int i = 0; i < arr.length(); i++) {
+                            int id = arr.getJSONObject(i).optInt("display", -1);
+                            if (ids.length() > 0) ids.append(", ");
+                            ids.append(id);
+                        }
+                    }
+                    String ovText = o.optBoolean("shown", false)
+                        ? "显示中 · display " + o.optInt("display", -1) + " · " + o.optInt("opacity", 100) + "%"
+                        : "未显示";
+                    text = "daemon: 在线\n小窗: " + ovText + "\n虚拟屏: " + (ids.length() == 0 ? "无" : ids.toString());
+                } catch (Throwable t) {
+                    text = "daemon: 未连接\n先在 Termux 运行 andcli start 创建虚拟屏";
+                }
+                final String ft = text;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { statusView.setText(ft); }
+                });
+            }
+        }).start();
+    }
+
+    void controlDaemon(final String action) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String msg = null;
+                try {
+                    if ("open".equals(action)) {
+                        JSONObject vd = new JSONObject(daemonCall("{\"cmd\":\"vdisplay_list\"}", 3000));
+                        JSONArray arr = vd.optJSONArray("displays");
+                        if (arr == null || arr.length() == 0) {
+                            msg = "没有虚拟屏，请先在 Termux 运行 andcli vdisplay create";
+                        } else {
+                            int id = arr.getJSONObject(arr.length() - 1).optInt("display", -1);
+                            JSONObject r = new JSONObject(daemonCall("{\"cmd\":\"overlay_show\",\"display\":" + id + "}", 8000));
+                            if (!r.optBoolean("ok", false)) msg = "打开小窗失败: " + r.optString("error", "未知错误");
+                        }
+                    } else if ("close".equals(action)) {
+                        daemonCall("{\"cmd\":\"overlay_hide\"}", 4000);
+                    } else if ("destroy".equals(action)) {
+                        JSONObject vd = new JSONObject(daemonCall("{\"cmd\":\"vdisplay_list\"}", 3000));
+                        JSONArray arr = vd.optJSONArray("displays");
+                        if (arr == null || arr.length() == 0) msg = "当前没有虚拟屏";
+                        else {
+                            int id = arr.getJSONObject(arr.length() - 1).optInt("display", -1);
+                            daemonCall("{\"cmd\":\"vdisplay_destroy\",\"display\":" + id + "}", 4000);
+                        }
+                    }
+                } catch (Throwable t) {
+                    msg = "daemon 未连接或操作失败";
+                }
+                final String fm = msg;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (fm != null) Toast.makeText(MainActivity.this, fm, Toast.LENGTH_SHORT).show();
+                    }
+                });
+                refreshStatus();
+            }
+        }).start();
     }
 }

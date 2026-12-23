@@ -6,9 +6,14 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Binder;
 import android.os.Bundle;
+import android.os.Process;
 
 import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileInputStream;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -28,6 +33,20 @@ import java.nio.charset.StandardCharsets;
  */
 public class CommandProvider extends ContentProvider {
     static final int DAEMON_PORT = 17891;
+    static final String TOKEN_FILE = "/data/local/tmp/andcli/token";
+
+    static String readTokenFile() {
+        try {
+            File f = new File(TOKEN_FILE);
+            if (!f.exists()) return "";
+            FileInputStream in = new FileInputStream(f);
+            byte[] buf = new byte[(int) Math.min(256, f.length())];
+            int n = in.read(buf);
+            in.close();
+            if (n <= 0) return "";
+            return new String(buf, 0, n, StandardCharsets.UTF_8).trim();
+        } catch (Throwable t) { return ""; }
+    }
 
     @Override public boolean onCreate() { return true; }
     @Override public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) { return null; }
@@ -65,6 +84,12 @@ public class CommandProvider extends ContentProvider {
     @Override
     public Bundle call(String method, String arg, Bundle extras) {
         Bundle out = new Bundle();
+        int uid = Binder.getCallingUid();
+        if (uid != Process.myUid() && uid != 0 && uid != 2000) {
+            out.putBoolean("ok", false);
+            out.putString("result", "{\"ok\":false,\"code\":\"forbidden\",\"error\":\"provider is restricted to shell/root/self\"}");
+            return out;
+        }
         if ("settings".equals(method) || "get_settings".equals(method)) {
             Context c = getContext();
             String json = settingsJson(c);
@@ -145,11 +170,17 @@ public class CommandProvider extends ContentProvider {
     static String forward(String requestJson) {
         Socket s = new Socket();
         try {
+            String req = requestJson == null ? "" : requestJson.trim();
+            String tok = readTokenFile();
+            if (!tok.isEmpty() && req.startsWith("{") && req.endsWith("}")) {
+                String inner = req.substring(1, req.length() - 1).trim();
+                req = "{\"token\":\"" + esc(tok) + "\"" + (inner.isEmpty() ? "" : "," + inner) + "}";
+            }
             s.connect(new java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), DAEMON_PORT), 3000);
             s.setSoTimeout(35000);
             s.setTcpNoDelay(true);
             OutputStream os = s.getOutputStream();
-            os.write((requestJson + "\n").getBytes(StandardCharsets.UTF_8));
+            os.write((req + "\n").getBytes(StandardCharsets.UTF_8));
             os.flush();
             BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
             return r.readLine();

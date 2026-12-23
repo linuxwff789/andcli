@@ -38,11 +38,14 @@ jobs:
           ls -la build/classes.dex
           sha256sum build/classes.dex | tee build/classes.dex.sha256
 
-      - name: Cache debug keystore
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: andcli-debug-keystore-v1
+      - name: Configure shared debug keystore (matches local install signature)
+        env:
+          ANDROID_DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+        run: |
+          set -e
+          mkdir -p ~/.android
+          echo "$ANDROID_DEBUG_KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+          chmod 600 ~/.android/debug.keystore
 
       - name: Build Android APK (daemon + ML Kit OCR)
         run: |

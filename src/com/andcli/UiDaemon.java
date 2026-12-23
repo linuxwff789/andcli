@@ -83,6 +83,8 @@ public class UiDaemon {
         | AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
         | AccessibilityEvent.TYPE_WINDOWS_CHANGED;
     static volatile boolean running = true;
+    static volatile String authToken = "";
+    static final String TOKEN_FILE = "/data/local/tmp/andcli/token";
     static long snapshotSeq = 0;
     static final LinkedHashMap<String, Elem> refs = new LinkedHashMap<>();
     static int screenW = 1080, screenH = 2400;
@@ -128,6 +130,8 @@ public class UiDaemon {
     static volatile boolean overlayShown = false;
     static volatile int overlayTicks = 0;
     static volatile boolean overlayHasFrame = false;
+    static volatile int overlayOpacity = 0;
+    static volatile String lastOverlayClose = "";
     static Bitmap overlayThumb;
     static Canvas overlayThumbCanvas;
     static final Paint overlayThumbPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
@@ -324,6 +328,8 @@ public class UiDaemon {
         boolean truncated = false;
         final int maxElems;
         int displayId = 0;
+        int maxDepth = 80;
+        String filter = null;
         Builder(int maxElems) { this.maxElems = maxElems; }
 
         void mix(String s) {
@@ -334,7 +340,7 @@ public class UiDaemon {
         void mixInt(int v) { if (!includeInHash) return; hash ^= v; hash *= 0x100000001b3L; }
 
         void visit(AccessibilityNodeInfo n, int depth, List<String> texts, boolean[] hasApp) {
-            if (n == null || depth > 80 || nodeCount > 6000) { truncated = true; return; }
+            if (n == null || depth > maxDepth || nodeCount > 6000) { truncated = true; return; }
             nodeCount++;
             boolean visible = n.isVisibleToUser();
             if (!visible) return;
@@ -360,8 +366,13 @@ public class UiDaemon {
             boolean interactive = clickable || longClickable || editable || scrollable;
             if (r.width() >= 5 && r.height() >= 5 && (label.length() > 0 || interactive)) {
                 String role = roleOf(n);
+                boolean pass = filter == null || filter.isEmpty();
+                if (!pass) {
+                    String hay = (label + " " + (rid == null ? "" : rid) + " " + cls).toLowerCase();
+                    pass = hay.contains(filter);
+                }
                 String key = role + "|" + label + "|" + r.left + "," + r.top + "," + r.right + "," + r.bottom;
-                if (seen.add(key) && elems.size() < maxElems) {
+                if (pass && seen.add(key) && elems.size() < maxElems) {
                     Elem e = new Elem();
                     e.ref = "@e" + (elems.size() + 1);
                     e.role = role; e.label = label; e.desc = n.getContentDescription() == null ? "" : n.getContentDescription().toString();
@@ -407,10 +418,16 @@ public class UiDaemon {
     }
 
     static TreeResult readTree(int maxElems, boolean includeTexts, int targetDisplay) {
+        return readTree(maxElems, includeTexts, targetDisplay, 80, null);
+    }
+
+    static TreeResult readTree(int maxElems, boolean includeTexts, int targetDisplay, int maxDepth, String filter) {
         TreeResult tr = new TreeResult();
         long t0 = SystemClock.uptimeMillis();
         Builder b = new Builder(maxElems);
         b.displayId = targetDisplay;
+        b.maxDepth = maxDepth > 0 ? maxDepth : 80;
+        b.filter = filter == null || filter.isEmpty() ? null : filter.toLowerCase();
         List<String> texts = includeTexts ? new ArrayList<String>() : null;
         StringBuilder windowsJson = new StringBuilder();
         String focusPkg = "", focusTitle = "", focusClass = "";
@@ -1049,8 +1066,16 @@ public class UiDaemon {
     }
 
     static String launchOnDisplay(String pkg, int displayId) {
+        if (pkg == null || !pkg.matches("[A-Za-z0-9_.]+")) return err("bad_args", "invalid package name");
+        String disabled = execShell("pm list packages -d 2>/dev/null | grep -x 'package:" + pkg + "'");
+        if (!disabled.trim().isEmpty()) {
+            return err("app_disabled", pkg + " is frozen/disabled; unfreeze it first (e.g. open IceBox)");
+        }
         if (displayId == 0) {
             String out = execShell("monkey -p " + pkg + " -c android.intent.category.LAUNCHER 1 2>&1");
+            if (out.contains("No activities found") || out.contains("aborted")) {
+                return err("launch_failed", trim(out, 400));
+            }
             return "{\"ok\":true,\"cmd\":\"launch\",\"package\":" + q(pkg) + ",\"display\":0,\"output\":" + q(trim(out, 300)) + "}";
         }
         if (!vdisplays.containsKey(displayId)) return err("not_found", "no such virtual display: " + displayId);
@@ -1061,12 +1086,12 @@ public class UiDaemon {
             line = line.trim();
             if (line.contains("/") && !line.startsWith("priority") && !line.contains(" ")) comp = line;
         }
-        String cmd;
-        if (!comp.isEmpty()) {
-            cmd = "am start --display " + displayId + " -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n " + comp + " 2>&1";
-        } else {
-            cmd = "am start --display " + displayId + " -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p " + pkg + " 2>&1";
+        if (comp.isEmpty()) {
+            String inst = execShell("pm list packages 2>/dev/null | grep -x 'package:" + pkg + "'");
+            if (inst.trim().isEmpty()) return err("not_installed", pkg + " is not installed");
+            return err("launch_failed", pkg + " has no launcher activity (is it frozen/disabled?)");
         }
+        String cmd = "am start --display " + displayId + " -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n " + comp + " 2>&1";
         String out = execShell(cmd);
         boolean ok = out.contains("Starting:") || out.contains("Status: ok") || out.contains("Warning: Activity not started");
         if (!ok) return err("launch_failed", trim(out, 500));
@@ -1083,11 +1108,13 @@ public class UiDaemon {
         final Paint closeBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         final Paint closeLinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         final RectF closeRect = new RectF();
+        final RectF resizeRect = new RectF();
         final WindowManager wm;
         final WindowManager.LayoutParams lp;
         final Runnable onClose;
         float downRawX, downRawY;
-        int startX, startY;
+        int startX, startY, startW, startH;
+        int mode; // 1 drag, 2 close, 3 resize
         boolean moved;
 
         OverlayView(Context c, WindowManager wm, WindowManager.LayoutParams lp, Runnable onClose) {
@@ -1128,24 +1155,61 @@ public class UiDaemon {
             float pad = cs * 0.3f;
             canvas.drawLine(closeRect.left + pad, closeRect.top + pad, closeRect.right - pad, closeRect.bottom - pad, closeLinePaint);
             canvas.drawLine(closeRect.right - pad, closeRect.top + pad, closeRect.left + pad, closeRect.bottom - pad, closeLinePaint);
+            float rs = Math.min(44f, Math.min(w, h) / 5f);
+            resizeRect.set(w - rs, h - rs, w, h);
+            float p2 = rs * 0.28f;
+            canvas.drawLine(w - p2, h - p2, w - p2, h - rs * 0.5f, closeLinePaint);
+            canvas.drawLine(w - p2, h - p2, w - rs * 0.5f, h - p2, closeLinePaint);
+            canvas.drawLine(w - rs * 0.55f, h - p2, w - p2, h - rs * 0.55f, closeLinePaint);
         }
 
         @Override public boolean onTouchEvent(android.view.MotionEvent ev) {
             switch (ev.getActionMasked()) {
                 case android.view.MotionEvent.ACTION_DOWN:
                     downRawX = ev.getRawX(); downRawY = ev.getRawY();
-                    startX = lp.x; startY = lp.y; moved = false;
+                    startX = lp.x; startY = lp.y; startW = lp.width; startH = lp.height;
+                    moved = false;
+                    if (closeRect.contains(ev.getX(), ev.getY())) mode = 2;
+                    else if (resizeRect.contains(ev.getX(), ev.getY())) mode = 3;
+                    else mode = 1;
                     return true;
                 case android.view.MotionEvent.ACTION_MOVE:
                     float dx = ev.getRawX() - downRawX, dy = ev.getRawY() - downRawY;
                     if (Math.abs(dx) > 8 || Math.abs(dy) > 8) moved = true;
-                    if (moved) {
-                        lp.x = startX + (int) dx; lp.y = startY + (int) dy;
-                        try { wm.updateViewLayout(this, lp); } catch (Throwable ignored) {}
+                    if (!moved) return true;
+                    android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+                    if (mode == 3) {
+                        int maxW = Math.max(120, dm.widthPixels - lp.x);
+                        int maxH = Math.max(120, dm.heightPixels - lp.y);
+                        float ratio = startH / (float) Math.max(1, startW);
+                        int nw = Math.max(120, startW + (int) dx);
+                        int nh = Math.round(nw * ratio);
+                        if (nh > maxH) { nh = maxH; nw = Math.round(nh / ratio); }
+                        if (nw > maxW) { nw = maxW; nh = Math.round(nw * ratio); }
+                        lp.width = Math.max(120, nw);
+                        lp.height = Math.max(120, nh);
+                    } else if (mode == 1) {
+                        int maxX = Math.max(0, dm.widthPixels - lp.width);
+                        int maxY = Math.max(0, dm.heightPixels - lp.height);
+                        lp.x = Math.max(0, Math.min(maxX, startX + (int) dx));
+                        lp.y = Math.max(0, Math.min(maxY, startY + (int) dy));
                     }
+                    try { wm.updateViewLayout(this, lp); } catch (Throwable ignored) {}
                     return true;
                 case android.view.MotionEvent.ACTION_UP:
-                    if (!moved && closeRect.contains(ev.getX(), ev.getY()) && onClose != null) onClose.run();
+                    if (!moved) {
+                        if (mode == 2 && onClose != null) onClose.run();
+                        return true;
+                    }
+                    if (mode == 1) {
+                        android.util.DisplayMetrics dm2 = getResources().getDisplayMetrics();
+                        int sw = dm2.widthPixels, sh = dm2.heightPixels;
+                        if (lp.x < sw / 6) lp.x = 0;
+                        else if (lp.x + lp.width > sw * 5 / 6) lp.x = Math.max(0, sw - lp.width);
+                        if (lp.y < sh / 6) lp.y = 0;
+                        else if (lp.y + lp.height > sh * 5 / 6) lp.y = Math.max(0, sh - lp.height);
+                    }
+                    try { wm.updateViewLayout(this, lp); } catch (Throwable ignored) {}
                     return true;
             }
             return false;
@@ -1201,6 +1265,8 @@ public class UiDaemon {
         overlayDisplay = -1;
         overlayTicks = 0;
         overlayHasFrame = false;
+        overlayOpacity = 0;
+        overlayOpacity = 0;
         if (overlayThumb != null) {
             if (!overlayThumb.isRecycled()) overlayThumb.recycle();
             overlayThumb = null;
@@ -1211,12 +1277,26 @@ public class UiDaemon {
     static String showOverlay(int displayId, int x, int y, int width, int height, int opacityPct) {
         VDisplay v = vdisplays.get(displayId);
         if (v == null) return err("not_found", "no such virtual display: " + displayId);
-        if (width <= 0) width = 270;
+        if (width <= 0) width = 300;
         if (height <= 0) height = Math.max(1, width * v.height / v.width);
-        final int fw = width, fh = height, fx = x, fy = y;
         touchDisplay(displayId);
         final WindowManager wm = overlayWm();
         if (wm == null) return err("no_window_manager", "cannot get WindowManager");
+        int sw = 1080, sh = 2400;
+        try {
+            android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+            wm.getDefaultDisplay().getRealMetrics(dm);
+            sw = dm.widthPixels; sh = dm.heightPixels;
+        } catch (Throwable ignored) {}
+        if (width > sw) width = sw;
+        if (height > sh) height = sh;
+        if (width < 120) width = 120;
+        if (height < 120) height = 120;
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (x + width > sw) x = Math.max(0, sw - width);
+        if (y + height > sh) y = Math.max(0, sh - height);
+        final int fw = width, fh = height, fx = x, fy = y;
         try {
             runOverlay(new Runnable() {
                 @Override public void run() {
@@ -1242,15 +1322,17 @@ public class UiDaemon {
                     overlayShown = true;
 
                     final VDisplay vd = vdisplays.get(displayId);
-                    final int tw = fw, th = fh;
                     overlayTicks = 0;
                     overlayHasFrame = false;
+                    overlayOpacity = opacityPct;
                     overlayThumb = null;
                     overlayThumbCanvas = null;
                     overlayTick = new Runnable() {
                         @Override public void run() {
                             if (!overlayShown || !(overlayView instanceof OverlayView) || vd == null) return;
                             try {
+                                final int tw = overlayLp != null ? Math.max(1, overlayLp.width) : fw;
+                                final int th = overlayLp != null ? Math.max(1, overlayLp.height) : fh;
                                 synchronized (vd) {
                                     Bitmap src = vd.latest;
                                     if (src != null && !src.isRecycled()) {
@@ -1289,6 +1371,18 @@ public class UiDaemon {
             + ",\"opacity\":" + opacityPct + ",\"close_action\":" + q(overlayCloseAction) + "}";
     }
 
+    static String extractProviderJson(String out) {
+        if (out == null) return null;
+        int idx = out.indexOf("result=");
+        if (idx < 0) return null;
+        int st = out.indexOf("{", idx);
+        if (st < 0) return null;
+        int en = out.indexOf(", ok=", st);
+        if (en > st) return out.substring(st, en);
+        int last = out.lastIndexOf("}");
+        return last > st ? out.substring(st, last + 1) : null;
+    }
+
     static Map<String, Object> loadAppSettings() {
         String raw = null;
         try {
@@ -1297,19 +1391,16 @@ public class UiDaemon {
                 android.net.Uri.parse("content://com.andcli/settings"), "settings", null, null);
             raw = b == null ? null : b.getString("result");
         } catch (Throwable ignored) {}
-        if (raw == null || !raw.startsWith("{")) {
+        if (raw != null && raw.startsWith("{")) {
             try {
-                String out = execShell("content call --uri content://com.andcli/settings --method settings");
-                int idx = out.indexOf("result=");
-                if (idx >= 0) {
-                    int st = out.indexOf("{", idx);
-                    int en = out.indexOf(", ok=", st);
-                    if (st >= 0) raw = en > st ? out.substring(st, en) : out.substring(st, out.lastIndexOf("}") + 1);
-                }
+                Map<String, Object> m = parseFlatJson(raw);
+                if (boolOf(m.get("ok"), false)) return m;
             } catch (Throwable ignored) {}
         }
         try {
-            if (raw != null && raw.startsWith("{")) {
+            String out = execShell("content call --uri content://com.andcli/settings --method settings");
+            raw = extractProviderJson(out);
+            if (raw != null) {
                 Map<String, Object> m = parseFlatJson(raw);
                 if (boolOf(m.get("ok"), false)) return m;
             }
@@ -1346,6 +1437,76 @@ public class UiDaemon {
             + ",\"opacity\":" + s.get("opacity") + "}";
     }
 
+    static String settingsSetCmd(Map<String, Object> req) {
+        StringBuilder j = new StringBuilder("{");
+        boolean first = true;
+        if (req.containsKey("close_action")) {
+            String ca = str(req.get("close_action"));
+            if (!"destroy".equals(ca) && !"stop_app".equals(ca)) ca = "hide";
+            j.append("\"close_action\":").append(q(ca));
+            first = false;
+        }
+        String[] keys = new String[]{"width", "x", "y", "opacity"};
+        int[] los = new int[]{120, 0, 0, 30};
+        int[] his = new int[]{1000, 2400, 2400, 100};
+        for (int i = 0; i < keys.length; i++) {
+            if (req.containsKey(keys[i])) {
+                int v = intOf(req.get(keys[i]), los[i]);
+                if (v < los[i]) v = los[i];
+                if (v > his[i]) v = his[i];
+                if (!first) j.append(",");
+                j.append("\"").append(keys[i]).append("\":").append(v);
+                first = false;
+            }
+        }
+        j.append("}");
+        String raw = null;
+        try {
+            if (shellContext == null) shellContext = makeShellContext(Looper.getMainLooper());
+            android.os.Bundle b = shellContext.getContentResolver().call(
+                android.net.Uri.parse("content://com.andcli/settings"), "settings_set", j.toString(), null);
+            raw = b == null ? null : b.getString("result");
+        } catch (Throwable ignored) {}
+        if (raw == null || !raw.startsWith("{")) {
+            try {
+                String out = execShell("content call --uri content://com.andcli/settings --method settings_set --arg '" + j + "'");
+                raw = extractProviderJson(out);
+            } catch (Throwable ignored) {}
+        }
+        if (raw == null || !raw.startsWith("{")) return err("settings_failed", "could not update app settings");
+        try { applyOverlaySettingsLive(); } catch (Throwable ignored) {}
+        return raw;
+    }
+
+    static void applyOverlaySettingsLive() {
+        final Map<String, Object> s = readSettings();
+        final String ca = str(s.get("close_action"));
+        final int op = intOf(s.get("opacity"), 100);
+        if (ca != null) overlayCloseAction = ca;
+        if (overlayShown) {
+            try {
+                runOverlay(new Runnable() {
+                    @Override public void run() {
+                        if (overlayLp != null) {
+                            overlayLp.alpha = Math.max(0.25f, Math.min(1f, op / 100f));
+                            overlayOpacity = op;
+                            try { overlayWm.updateViewLayout(overlayView, overlayLp); } catch (Throwable ignored) {}
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    static String reloadOverlayCmd() {
+        applyOverlaySettingsLive();
+        Map<String, Object> s = readSettings();
+        return "{\"ok\":true,\"cmd\":\"overlay_reload\",\"shown\":" + jbool(overlayShown)
+            + ",\"display\":" + overlayDisplay
+            + ",\"opacity\":" + intOf(s.get("opacity"), 100)
+            + ",\"close_action\":" + q(str(s.get("close_action"))) + "}";
+    }
+
     static boolean isSafeStopPackage(String pkg) {
         if (pkg == null || pkg.isEmpty()) return false;
         if (pkg.equals("android") || pkg.equals("com.android.systemui")
@@ -1360,18 +1521,25 @@ public class UiDaemon {
         String action = overlayCloseAction;
         hideOverlayQuiet();
         if (disp < 0) return;
+        long now = System.currentTimeMillis();
         if ("destroy".equals(action)) {
             destroyVDisplay(disp);
+            lastOverlayClose = "{\"time\":" + now + ",\"action\":\"destroy\",\"display\":" + disp + ",\"ok\":true}";
         } else if ("stop_app".equals(action)) {
+            try { readTree(1, false, disp); } catch (Throwable ignored) {}
             String pkg = displayPkg.get(disp);
-            if (pkg == null) {
-                try { readTree(1, false, disp); } catch (Throwable ignored) {}
-                pkg = displayPkg.get(disp);
-            }
             destroyVDisplay(disp);
+            boolean ok = false;
             if (isSafeStopPackage(pkg)) {
                 try { execShell("am force-stop " + pkg); } catch (Throwable ignored) {}
+                String alive = "";
+                try { alive = execShell("pidof " + pkg); } catch (Throwable ignored) {}
+                ok = alive.trim().isEmpty();
             }
+            lastOverlayClose = "{\"time\":" + now + ",\"action\":\"stop_app\",\"display\":" + disp
+                + ",\"pkg\":" + q(pkg) + ",\"ok\":" + jbool(ok) + "}";
+        } else {
+            lastOverlayClose = "{\"time\":" + now + ",\"action\":\"hide\",\"display\":" + disp + ",\"ok\":true}";
         }
     }
 
@@ -1416,7 +1584,11 @@ public class UiDaemon {
         if (overlayLp != null) pos = ",\"x\":" + overlayLp.x + ",\"y\":" + overlayLp.y + ",\"width\":" + overlayLp.width + ",\"height\":" + overlayLp.height;
         return "{\"ok\":true,\"cmd\":\"overlay_status\",\"shown\":" + jbool(overlayShown)
             + ",\"display\":" + overlayDisplay + ",\"has_frame\":" + jbool(overlayHasFrame)
-            + ",\"ticks\":" + overlayTicks + pos + "}";
+            + ",\"ticks\":" + overlayTicks + pos
+            + ",\"opacity\":" + overlayOpacity
+            + ",\"close_action\":" + q(overlayCloseAction)
+            + ",\"last_close\":" + (lastOverlayClose.isEmpty() ? "null" : lastOverlayClose)
+            + "}";
     }
 
 
@@ -1655,8 +1827,10 @@ public class UiDaemon {
                 int max = intOf(req.get("max"), 250);
                 boolean texts = boolOf(req.get("texts"), false);
                 int display = intOf(req.get("display"), 0);
+                int depth = intOf(req.get("depth"), 80);
+                String filter = str(req.get("filter"));
                 touchDisplay(display);
-                return readTree(max, texts, display).json;
+                return readTree(max, texts, display, depth, filter).json;
             }
             if ("vdisplay_create".equals(cmd)) {
                 return createVDisplay(intOf(req.get("width"), 1080), intOf(req.get("height"), 2400), intOf(req.get("dpi"), 356),
@@ -1677,6 +1851,12 @@ public class UiDaemon {
             }
             if ("settings".equals(cmd)) {
                 return settingsCmd();
+            }
+            if ("settings_set".equals(cmd)) {
+                return settingsSetCmd(req);
+            }
+            if ("overlay_reload".equals(cmd)) {
+                return reloadOverlayCmd();
             }
             if ("overlay_hide".equals(cmd)) {
                 return hideOverlay();
@@ -2127,6 +2307,31 @@ public class UiDaemon {
         return i;
     }
 
+    static void initAuthToken() {
+        try {
+            File f = new File(TOKEN_FILE);
+            if (f.exists() && f.canRead()) {
+                String t = new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).trim();
+                if (!t.isEmpty()) { authToken = t; return; }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            byte[] b = new byte[16];
+            new java.security.SecureRandom().nextBytes(b);
+            StringBuilder sb = new StringBuilder();
+            for (byte x : b) sb.append(String.format("%02x", x));
+            String t = sb.toString();
+            File f = new File(TOKEN_FILE);
+            File parent = f.getParentFile();
+            if (parent != null) parent.mkdirs();
+            FileOutputStream fos = new FileOutputStream(f, false);
+            fos.write(t.getBytes(StandardCharsets.UTF_8));
+            fos.close();
+            try { f.setReadable(true, false); } catch (Throwable ignored) {}
+            authToken = t;
+        } catch (Throwable ignored) {}
+    }
+
     public static void main(String[] args) throws Exception {
         Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
             @Override public void uncaughtException(Thread t, Throwable e) {
@@ -2134,6 +2339,13 @@ public class UiDaemon {
             }
         });
         setupAutomation();
+        initAuthToken();
+        Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+            @Override public void run() {
+                try { destroyAllVDisplays(); } catch (Throwable ignored) {}
+                try { removeOverlayInternal(); } catch (Throwable ignored) {}
+            }
+        }));
         ServerSocket ss = new ServerSocket(PORT, 16, InetAddress.getByName("127.0.0.1"));
         ss.setReuseAddress(true);
         System.out.println("andcli daemon listening on 127.0.0.1:" + PORT);
@@ -2148,7 +2360,13 @@ public class UiDaemon {
                 String line = in.readLine();
                 if (line != null) {
                     Map<String, Object> req = parseFlatJson(line);
-                    String resp = handle(req);
+                    String resp;
+                    String tok = str(req.get("token"));
+                    if (!authToken.isEmpty() && (tok == null || !tok.equals(authToken))) {
+                        resp = err("unauthorized", "missing or invalid token (read /data/local/tmp/andcli/token)");
+                    } else {
+                        resp = handle(req);
+                    }
                     out.println(resp);
                     out.flush();
                 }
