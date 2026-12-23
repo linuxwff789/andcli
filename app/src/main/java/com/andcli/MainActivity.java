@@ -7,6 +7,9 @@ import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.provider.Settings;
 import android.os.Bundle;
 import android.text.InputType;
@@ -44,6 +47,7 @@ public class MainActivity extends Activity {
     TextView summary;
     TextView statusView;
     TextView detectView;
+    TextView envSummary;
 
     int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
@@ -85,6 +89,14 @@ public class MainActivity extends Activity {
         sub.setPadding(0, dp(6), 0, dp(14));
         root.addView(sub);
 
+        envSummary = tv("当前状态：检测中…", 14);
+        envSummary.setPadding(dp(12), dp(10), dp(12), dp(10));
+        envSummary.setBackgroundColor(0xFFF0F4F8);
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        elp.setMargins(0, dp(4), 0, dp(12));
+        root.addView(envSummary, elp);
+
         root.addView(tv("关闭小窗时的动作", 17));
         closeGroup = new RadioGroup(this);
         rbHide = mkRadio("仅关闭小窗（应用继续在虚拟屏运行）", 1001);
@@ -121,11 +133,12 @@ public class MainActivity extends Activity {
         mrow.addView(bDetect, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         mrow.addView(bWizard, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         root.addView(mrow);
-        detectView = tv("环境检测：点“检测环境”", 12);
-        detectView.setPadding(0, dp(4), 0, dp(6));
+        detectView = tv("环境检测：点“检测环境”查看当前模式与可用性", 12);
+        detectView.setPadding(dp(8), dp(8), dp(8), dp(8));
+        detectView.setBackgroundColor(0xFFFAFAFA);
         root.addView(detectView);
         bDetect.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { detectEnvironment(); }
+            @Override public void onClick(View v) { detectEnvironment(true); }
         });
         bWizard.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showWizard(); }
@@ -422,12 +435,21 @@ public class MainActivity extends Activity {
             ProcessBuilder pb = new ProcessBuilder(argv);
             pb.redirectErrorStream(true);
             Process p = pb.start();
+            boolean done = p.waitFor(1200, java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (!done) { try { p.destroyForcibly(); } catch (Throwable ignored) {} return ""; }
             BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
             StringBuilder sb = new StringBuilder();
             String line;
-            while ((line = r.readLine()) != null && sb.length() < 400) sb.append(line).append("\n");
-            p.waitFor();
-            return sb.toString().trim();
+            long end = System.currentTimeMillis() + 800;
+            while (System.currentTimeMillis() < end) {
+                while (r.ready() && sb.length() < 400) {
+                    int c = r.read();
+                    if (c < 0) break;
+                    sb.append((char) c);
+                }
+                if (!r.ready()) break;
+            }
+            return sb.toString().replace("\r", "").trim();
         } catch (Throwable t) { return ""; }
     }
 
@@ -452,94 +474,199 @@ public class MainActivity extends Activity {
         return "auto";
     }
 
-    void detectEnvironment() {
+    static String modeLabel(String m) {
+        if ("root".equals(m)) return "Root（su → uid 2000）";
+        if ("shizuku".equals(m)) return "Shizuku 免 Root（rish）";
+        if ("adb".equals(m)) return "无线调试免 Root（adb shell）";
+        if ("shell".equals(m)) return "shell(uid 2000) 直接启动";
+        return "自动（Root / Shizuku / 无线 ADB / shell）";
+    }
+
+    void detectEnvironment() { detectEnvironment(false); }
+
+    void detectEnvironment(final boolean showDialog) {
+        if (envSummary != null) envSummary.setText("当前状态：检测中…");
+        if (detectView != null) detectView.setText("环境检测中…");
         new Thread(new Runnable() {
             @Override public void run() {
-                StringBuilder sb = new StringBuilder();
-                int uid = android.os.Process.myUid();
-                sb.append("App uid: ").append(uid).append("\n");
-
-                String suPath = "";
-                for (String p : new String[]{"/system/bin/su", "/system/xbin/su", "/sbin/su", "/data/adb/ksu/bin/su", "/data/adb/magisk/su"}) {
-                    try { if (new File(p).exists()) { suPath = p; break; } } catch (Throwable ignored) {}
-                }
-                if (suPath.isEmpty()) {
-                    String w = runQuick("/system/bin/sh", "-c", "command -v su 2>/dev/null");
-                    if (!w.isEmpty()) suPath = w.split("\n")[0];
-                }
-                sb.append("Root/su(本机): ").append(suPath.isEmpty() ? "App 沙箱无法访问 su（以 CLI 检测为准）" : "找到 " + suPath).append("\n");
-
-                boolean shizuku = false;
+                StringBuilder detail = new StringBuilder();
+                StringBuilder card = new StringBuilder();
+                String summaryLine;
                 try {
-                    getPackageManager().getPackageInfo("moe.shizuku.privileged.api", 0);
-                    shizuku = true;
-                } catch (Throwable ignored) {}
-                String rish = "";
-                for (String p : new String[]{"/data/local/tmp/rish", "/sdcard/rish", "/sdcard/Download/rish", "/storage/emulated/0/Download/rish", "/data/local/tmp/andcli/rish"}) {
-                    try { if (new File(p).exists()) { rish = p; break; } } catch (Throwable ignored) {}
-                }
-                sb.append("Shizuku: ").append(shizuku ? "App 已安装" : "App 未安装")
-                    .append("；rish: ").append(rish.isEmpty() ? "常见路径未找到(~/rish 需在 Termux 用 ~/rish -c id 验证)" : rish).append("\n");
+                    int uid = android.os.Process.myUid();
+                    String selected = selectedControlMode();
+                    String saved = prefs.getString("control_mode", "auto");
+                    String cf = readSmallFile("/data/local/tmp/andcli/control");
+                    String effective = cf.isEmpty() ? saved : cf;
 
-                int wifi = -1;
-                try {
-                    wifi = Settings.Global.getInt(getContentResolver(), "adb_wifi_enabled", -1);
-                } catch (Throwable ignored) {}
-                String port = runQuick("/system/bin/getprop", "service.adb.tcp.port");
-                sb.append("无线 ADB: ").append(wifi == 1 ? "无线调试已开启" : (wifi == 0 ? "无线调试未开启" : "状态未知"))
-                    .append(port.isEmpty() ? "" : " · tcp.port=" + port)
-                    .append("；adb 命令需在 Termux 侧安装检测").append("\n");
-
-                String cf = readSmallFile("/data/local/tmp/andcli/control");
-                sb.append("control 文件: ").append(cf.isEmpty() ? "未写入" : cf)
-                    .append(" · 当前选择: ").append(selectedControlMode()).append("\n");
-
-                boolean online = daemonCall("{\"cmd\":\"info\"}", 1500).contains("\"ok\":true");
-                sb.append("daemon: ").append(online ? "在线" : "未启动/未连接").append("\n");
-
-                String cliResolved = "";
-                String cliRec = "";
-                try {
-                    String cs = readSmallFile("/data/local/tmp/andcli/control_status.json");
-                    if (!cs.isEmpty()) {
-                        JSONObject cj = new JSONObject(cs);
-                        cliResolved = cj.optString("resolved", "");
-                        cliRec = cj.optString("recommended", "");
-                        sb.append("CLI 检测(andcli control): ")
-                            .append("resolved=").append(cliResolved.isEmpty() ? "无" : cliResolved)
-                            .append(" · su=").append(cj.optBoolean("su", false))
-                            .append(" · rish=").append(cj.optString("rish", "").isEmpty() ? "无" : cj.optString("rish", ""))
-                            .append(" · adb=").append(cj.optString("adb", "").isEmpty() ? "无" : cj.optString("adb", ""))
-                            .append(" · uid=").append(cj.optInt("uid", -1)).append("\n");
-                        JSONArray hs = cj.optJSONArray("hints");
-                        if (hs != null && hs.length() > 0) {
-                            sb.append("提示：");
-                            for (int i = 0; i < hs.length() && i < 3; i++) {
-                                if (i > 0) sb.append("；");
-                                sb.append(hs.optString(i));
-                            }
-                            sb.append("\n");
-                        }
-                    } else {
-                        sb.append("CLI 检测: 未找到 control_status.json（在 Termux 运行一次 andcli control 可刷新真实检测）\n");
+                    String suPath = "";
+                    for (String p : new String[]{"/system/bin/su", "/system/xbin/su", "/sbin/su", "/data/adb/ksu/bin/su", "/data/adb/magisk/su"}) {
+                        try { if (new File(p).exists()) { suPath = p; break; } } catch (Throwable ignored) {}
                     }
-                } catch (Throwable ignored) {}
+                    if (suPath.isEmpty()) {
+                        String w = runQuick("/system/bin/sh", "-c", "command -v su 2>/dev/null");
+                        if (!w.isEmpty()) suPath = w.split("\n")[0];
+                    }
 
-                String advice;
-                if (!cliRec.isEmpty() && !"none".equals(cliRec)) {
-                    advice = "建议：" + ("root".equals(cliRec) ? "Root 模式可用" :
-                        ("shizuku".equals(cliRec) ? "可用 Shizuku 模式（确认 ~/rish）" :
-                        ("adb".equals(cliRec) ? "可用无线 ADB 模式" : "可用 shell 模式")));
-                } else if (!suPath.isEmpty()) advice = "建议：可直接用 Root 模式";
-                else if (shizuku) advice = "建议：优先用 Shizuku 模式（确认 ~/rish 可执行）";
-                else if (wifi == 1) advice = "建议：可用无线调试 + adb 模式（先在 Termux 安装 android-tools 并 pair/connect）";
-                else advice = "请在 Termux 运行 andcli control，然后按“配置向导”步骤配置免 Root 方式";
-                sb.append(advice);
+                    boolean shizuku = false;
+                    try {
+                        getPackageManager().getPackageInfo("moe.shizuku.privileged.api", 0);
+                        shizuku = true;
+                    } catch (Throwable ignored) {}
+                    String rish = "";
+                    for (String p : new String[]{"/data/local/tmp/rish", "/sdcard/rish", "/sdcard/Download/rish", "/storage/emulated/0/Download/rish", "/data/local/tmp/andcli/rish"}) {
+                        try { if (new File(p).exists()) { rish = p; break; } } catch (Throwable ignored) {}
+                    }
 
-                final String text = sb.toString();
-                runOnUiThread(new Runnable() {
-                    @Override public void run() { detectView.setText(text); }
-                });
+                    boolean dev = false;
+                    int wifi = -1;
+                    try {
+                        dev = Settings.Global.getInt(getContentResolver(), Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0) == 1;
+                        wifi = Settings.Global.getInt(getContentResolver(), "adb_wifi_enabled", -1);
+                    } catch (Throwable ignored) {}
+                    boolean wifiConnected = false;
+                    try {
+                        ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+                        if (cm != null) {
+                            for (Network n : cm.getAllNetworks()) {
+                                NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+                                if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) { wifiConnected = true; break; }
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                    String port = runQuick("/system/bin/getprop", "service.adb.tcp.port");
+
+                    boolean online = false;
+                    int dpid = -1, duid = -1;
+                    String derr = "";
+                    try {
+                        JSONObject info = new JSONObject(daemonCall("{\"cmd\":\"info\"}", 2200));
+                        online = info.optBoolean("ok", false);
+                        dpid = info.optInt("pid", -1);
+                        duid = info.optInt("uid", -1);
+                        derr = info.optString("error", "");
+                    } catch (Throwable t) { derr = String.valueOf(t); }
+
+                    String cliResolved = "";
+                    String cliRec = "";
+                    StringBuilder cliExtra = new StringBuilder();
+                    try {
+                        String cs = readSmallFile("/data/local/tmp/andcli/control_status.json");
+                        if (!cs.isEmpty()) {
+                            JSONObject cj = new JSONObject(cs);
+                            cliResolved = cj.optString("resolved", "");
+                            cliRec = cj.optString("recommended", "");
+                            cliExtra.append("CLI 检测(andcli control): resolved=").append(cliResolved.isEmpty() ? "无" : cliResolved)
+                                .append(" · su=").append(cj.optBoolean("su", false))
+                                .append(" · rish=").append(cj.optString("rish", "").isEmpty() ? "无" : cj.optString("rish", ""))
+                                .append(" · adb=").append(cj.optString("adb", "").isEmpty() ? "无" : cj.optString("adb", ""))
+                                .append(" · uid=").append(cj.optInt("uid", -1)).append("\n");
+                            JSONArray hs = cj.optJSONArray("hints");
+                            if (hs != null && hs.length() > 0) {
+                                cliExtra.append("提示：");
+                                for (int i = 0; i < hs.length() && i < 3; i++) {
+                                    if (i > 0) cliExtra.append("；");
+                                    cliExtra.append(hs.optString(i));
+                                }
+                                cliExtra.append("\n");
+                            }
+                        } else {
+                            cliExtra.append("CLI 检测: 未找到 control_status.json（在 Termux 运行一次 andcli control 可刷新真实检测）\n");
+                        }
+                    } catch (Throwable ignored) {}
+
+                    String availability;
+                    boolean available = online;
+                    if (online) {
+                        availability = "✅ 可用 — daemon 在线（pid " + dpid + "，uid " + (duid >= 0 ? duid : uid) + "），CLI 可直接调用"
+                            + (duid == 2000 ? "，无需 root" : "");
+                    } else {
+                        String why;
+                        if ("adb".equals(effective) || "adb".equals(selected)) {
+                            if (wifi != 1) why = "无线调试未开启（需先连接 WLAN 再打开无线调试）";
+                            else if (!wifiConnected) why = "未连接 WLAN";
+                            else why = "无线调试已开启但 daemon 未运行；在 Termux 执行 andcli start --via adb，或用配置向导重新配对";
+                        } else if ("shizuku".equals(effective) || "shizuku".equals(selected)) {
+                            why = shizuku ? (rish.isEmpty() ? "Shizuku App 已安装，但未找到 rish" : "已有 rish，但 daemon 未运行")
+                                : "Shizuku App 未安装";
+                        } else if ("root".equals(effective) || "root".equals(selected)) {
+                            why = suPath.isEmpty() ? "未找到 su（App 沙箱检测）" : "找到 su，但 daemon 未运行；执行 andcli start --via root";
+                        } else if ("shell".equals(effective) || "shell".equals(selected)) {
+                            why = "daemon 未运行；需在 adb shell/rish 内执行启动命令";
+                        } else {
+                            why = "daemon 未运行；请用配置向导配对，或在 Termux 执行 andcli start";
+                        }
+                        availability = "❌ 不可用 — " + why;
+                    }
+                    String now = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(new java.util.Date());
+
+                    card.append("当前选择：").append(modeLabel(selected)).append("\n");
+                    card.append("已保存：").append(saved).append(" · control 文件：").append(cf.isEmpty() ? "未写入" : cf)
+                        .append(" · 实际生效：").append(effective).append("\n");
+                    card.append("daemon：").append(online ? "在线" : "未连接")
+                        .append(online ? " · pid " + dpid + " · uid " + duid : "")
+                        .append("\n");
+                    card.append("可用性：").append(availability).append("\n");
+                    card.append("无线调试：").append(wifi == 1 ? "已开启" : (wifi == 0 ? "未开启" : "未知"))
+                        .append(" · WLAN：").append(wifiConnected ? "已连接" : "未连接")
+                        .append(" · 开发者选项：").append(dev ? "已开启" : "未开启").append("\n");
+                    card.append("检测时间：").append(now);
+                    summaryLine = card.toString();
+
+                    detail.append("App uid: ").append(uid).append("\n");
+                    detail.append("当前选择: ").append(selected).append(" · 已保存: ").append(saved)
+                        .append(" · control 文件: ").append(cf.isEmpty() ? "未写入" : cf)
+                        .append(" · 实际生效: ").append(effective).append("\n");
+                    detail.append("daemon: ").append(online ? "在线 pid=" + dpid + " uid=" + duid : "未连接" + (derr.isEmpty() ? "" : " (" + derr + ")"))
+                        .append("\n");
+                    detail.append("可用性: ").append(availability).append("\n");
+                    detail.append("Root/su(本机): ").append(suPath.isEmpty() ? "App 沙箱无法访问 su（以 CLI 检测为准）" : "找到 " + suPath).append("\n");
+                    detail.append("Shizuku: ").append(shizuku ? "App 已安装" : "App 未安装")
+                        .append("；rish: ").append(rish.isEmpty() ? "常见路径未找到(~/rish 需在 Termux 用 ~/rish -c id 验证)" : rish).append("\n");
+                    detail.append("开发者选项: ").append(dev ? "已开启" : "未开启")
+                        .append(" · 无线调试: ").append(wifi == 1 ? "已开启" : (wifi == 0 ? "未开启" : "未知"))
+                        .append(" · WLAN: ").append(wifiConnected ? "已连接" : "未连接")
+                        .append(port.isEmpty() ? "" : " · tcp.port=" + port).append("\n");
+                    detail.append(cliExtra);
+                    if (!cliRec.isEmpty() && !"none".equals(cliRec)) {
+                        detail.append("CLI 建议: ").append(modeLabel(cliRec)).append("\n");
+                    }
+                    final String finalCard = summaryLine;
+                    final String finalDetail = detail.toString();
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (envSummary != null) envSummary.setText(finalCard);
+                            if (detectView != null) detectView.setText(finalDetail);
+                            if (showDialog && !isFinishing()) {
+                                final String all = finalCard + "\n\n" + finalDetail;
+                                new AlertDialog.Builder(MainActivity.this)
+                                    .setTitle("环境检测结果")
+                                    .setMessage(all)
+                                    .setPositiveButton("关闭", null)
+                                    .setNeutralButton("复制", new android.content.DialogInterface.OnClickListener() {
+                                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                                            ClipboardManager cb = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                                            if (cb != null) cb.setPrimaryClip(ClipData.newPlainText("andcli 环境检测", all));
+                                            Toast.makeText(MainActivity.this, "已复制检测结果", Toast.LENGTH_SHORT).show();
+                                        }
+                                    })
+                                    .show();
+                            }
+                        }
+                    });
+                } catch (Throwable t) {
+                    final String err = "当前状态：检测失败 — " + t;
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (envSummary != null) envSummary.setText(err);
+                            if (detectView != null) detectView.setText(err);
+                            if (showDialog && !isFinishing()) {
+                                new AlertDialog.Builder(MainActivity.this).setTitle("环境检测失败")
+                                    .setMessage(err).setPositiveButton("关闭", null).show();
+                            }
+                        }
+                    });
+                }
             }
         }).start();
     }
