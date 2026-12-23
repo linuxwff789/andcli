@@ -10,8 +10,8 @@ android {
         applicationId 'com.andcli'
         minSdk 29
         targetSdk 34
-        versionCode 18
-        versionName '0.16.0'
+        versionCode 19
+        versionName '0.17.0'
     }
 
     compileOptions {
@@ -37,6 +37,10 @@ android {
     }
 
     packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            keepDebugSymbols += "**/*.so"
+        }
         resources.excludes += ['/META-INF/{AL2.0,LGPL2.1}', '/META-INF/*.version']
     }
 

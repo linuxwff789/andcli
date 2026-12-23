@@ -237,3 +237,18 @@ andcli control
 andcli start --via auto|root|shizuku|adb|shell
 ```
 - App 的「免 Root 控制方式」区域带**检测环境**与**配置向导**：检测 App uid、su 路径、Shizuku 安装/rish 常见路径、无线调试开关、control 文件、daemon 状态；向导提供 Root/Shizuku/无线 ADB/shell 的分步命令并可一键复制；`andcli wizard [mode]` 输出同样向导，`andcli control` 返回 `hints/recommended`。
+
+## v0.17.0: in-app wireless-debugging wizard (no Termux needed)
+
+App 的「配置向导」现在打开 **WizardActivity**：
+
+1. 开发者选项：显示开关状态，按钮直接打开「关于手机」/「开发者选项」
+2. 无线调试：显示 `adb_wifi_enabled` 状态，按钮直接跳到开发者选项并高亮「无线调试」（或打开 WLAN 设置）
+3. 配对码配对：填写 6 位配对码、配对端口、连接端口；可用 mDNS 自动查找端口；点「配对并连接」后调用 APK 内置的 adb（arm64，随 APK 打包在 jniLibs）执行：
+   - `adb pair 127.0.0.1:<pairPort> <code>`
+   - `adb connect 127.0.0.1:<connectPort>`
+   - 通过 `adb shell` 把 token/start.sh 写到 `/data/local/tmp/andcli` 并以 shell(uid 2000) 启动 daemon
+   - 成功后自动把 `control_mode` 设为 `adb`
+
+前置条件：手机需连接 WLAN 才能开启无线调试；配对时保持系统「使用配对码配对设备」弹窗开启。
+

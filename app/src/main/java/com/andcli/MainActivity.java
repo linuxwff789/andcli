@@ -66,6 +66,15 @@ public class MainActivity extends Activity {
         detectEnvironment();
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        if (prefs != null && closeGroup != null) {
+            loadFields();
+            refreshStatus();
+            detectEnvironment();
+        }
+    }
+
     void buildUi() {
         ScrollView sv = new ScrollView(this);
         LinearLayout root = new LinearLayout(this);
@@ -309,11 +318,12 @@ public class MainActivity extends Activity {
         } catch (Throwable t) { return ""; }
     }
 
-    static String daemonCall(String jsonReq, int timeoutMs) {
+    String daemonCall(String jsonReq, int timeoutMs) {
         Socket s = new Socket();
         try {
             String req = jsonReq.trim();
             String tok = readTokenFile();
+            if (tok.isEmpty() && prefs != null) tok = prefs.getString("daemon_token", "");
             if (!tok.isEmpty() && req.startsWith("{") && req.endsWith("}")) {
                 String inner = req.substring(1, req.length() - 1).trim();
                 req = "{\"token\":\"" + CommandProvider.esc(tok) + "\"" + (inner.isEmpty() ? "" : "," + inner) + "}";
@@ -535,6 +545,8 @@ public class MainActivity extends Activity {
     }
 
     void showWizard() {
+        startActivity(new Intent(MainActivity.this, WizardActivity.class));
+        if (true) return;
         final String mode = selectedControlMode();
         String title = "配置向导 · " + mode;
         String msg;
