@@ -278,3 +278,10 @@ App 的「配置向导」打开 **WizardActivity**，整个配对流程在 App �
 - 状态卡显示 Shizuku 服务版本、本 App 授权状态、Shizuku 模式可用性；Termux 的 rish 仅作为 CLI 可选启动路径单独显示
 - 修复 Shizuku newProcess 环境：环境参数传 null 继承服务器完整环境（否则子进程启动后立即退出）
 - 实测（Shizuku 服务由 shell uid 2000 启动，模拟无线调试无 root）：App 授权后用 Shizuku 启动 daemon，daemon `uid=2000`、`u:r:shell:s0`、`ppid=1` 常驻；CLI `ANDCLI_NO_SU=1 ANDCLI_CONTROL=shizuku` 完成 info / vdisplay / launch / observe / screenshot / tap-text
+
+## v0.17.6: Material 3 设置页与连接向导（减文字、卡片化）
+
+- 引入 `com.google.android.material:material 1.12.0` 与 `Theme.Material3.Light.NoActionBar`（自定义主题 `Theme.Andcli`），设置页/连接向导改为 MD3 卡片、胶囊按钮、圆角输入框、统一配色 `#F7F8FC` / `#0B57D0`
+- 设置页顶部「当前状态」卡片压缩为 5 行关键状态；检测结果弹窗只展示摘要+关键字段，完整检测信息通过「复制全部」获取
+- 控制方式/关闭动作选项缩短为一句话；小窗外观改为 2×2 输入框；详细检测文本不再堆在主页
+- 连接向导改为 Shizuku / 无线调试 / 开发者选项三张卡片，步骤压缩为 3 行；增加「Shizuku 授权并启动 daemon」一键按钮

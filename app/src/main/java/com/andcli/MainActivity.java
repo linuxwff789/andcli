@@ -1,12 +1,14 @@
 package com.andcli;
 
-import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.Typeface;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -24,6 +26,13 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.appcompat.app.AppCompatActivity;
+
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.card.MaterialCardView;
+import com.google.android.material.textfield.TextInputEditText;
+import com.google.android.material.textfield.TextInputLayout;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 import rikka.shizuku.Shizuku;
@@ -37,7 +46,7 @@ import java.net.InetAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 
-public class MainActivity extends Activity {
+public class MainActivity extends AppCompatActivity {
     static final String PREFS = "andcli_settings";
     SharedPreferences prefs;
     RadioGroup closeGroup;
@@ -103,69 +112,36 @@ public class MainActivity extends Activity {
 
     void buildUi() {
         ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+        sv.setBackgroundColor(0xFFF7F8FC);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(22), dp(24), dp(22), dp(32));
-        root.addView(tv("andcli 设置", 24));
-        TextView sub = tv("修改后点保存设置，下一次打开小窗生效。关闭按钮在小窗右上角 ×。", 13);
-        sub.setPadding(0, dp(6), 0, dp(14));
+        root.setPadding(dp(16), dp(20), dp(16), dp(32));
+
+        TextView title = tv("andcli", 30);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(0xFF1A1C1E);
+        root.addView(title);
+        TextView sub = tv("本地自动化控制台", 13);
+        sub.setTextColor(0xFF5F6368);
+        sub.setPadding(0, dp(2), 0, dp(16));
         root.addView(sub);
 
-        envSummary = tv("当前状态：检测中…", 14);
-        envSummary.setPadding(dp(12), dp(10), dp(12), dp(10));
-        envSummary.setBackgroundColor(0xFFF0F4F8);
-        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        elp.setMargins(0, dp(4), 0, dp(12));
-        root.addView(envSummary, elp);
-
-        root.addView(tv("关闭小窗时的动作", 17));
-        closeGroup = new RadioGroup(this);
-        rbHide = mkRadio("仅关闭小窗（应用继续在虚拟屏运行）", 1001);
-        rbDestroy = mkRadio("关闭小窗并销毁虚拟屏", 1002);
-        rbStop = mkRadio("关闭小窗并停止应用（销毁虚拟屏 + 强制停止当前应用）", 1003);
-        closeGroup.addView(rbHide);
-        closeGroup.addView(rbDestroy);
-        closeGroup.addView(rbStop);
-        root.addView(closeGroup);
-
-        TextView hm = tv("免 Root 控制方式（启动 daemon 的方式）", 17);
-        hm.setPadding(0, dp(18), 0, 0);
-        root.addView(hm);
-        TextView hmNote = tv("Root 模式用 su 切到 shell(2000)；Shizuku 模式由本 App 直接向 Shizuku 申请授权并通过 Shizuku 服务以 shell(2000) 启动 daemon（不需要 rish，也不用复制文件到任何私有目录）；无线调试模式通过 adb shell 启动。保存后会写入 /data/local/tmp/andcli/control 供 andcli CLI 读取。", 12);
-        hmNote.setPadding(0, dp(4), 0, dp(4));
-        root.addView(hmNote);
-        modeGroup = new RadioGroup(this);
-        modeGroup.setOrientation(RadioGroup.VERTICAL);
-        rbModeAuto = mkRadio("自动（优先 Root，其次 Shizuku / 无线 ADB / 当前 shell）", 2001);
-        rbModeRoot = mkRadio("Root（su -> uid 2000）", 2002);
-        rbModeShizuku = mkRadio("Shizuku 免 Root（rish）", 2003);
-        rbModeAdb = mkRadio("无线调试免 Root（adb shell）", 2004);
-        rbModeShell = mkRadio("已处于 shell(uid 2000) 时直接启动", 2005);
-        modeGroup.addView(rbModeAuto);
-        modeGroup.addView(rbModeRoot);
-        modeGroup.addView(rbModeShizuku);
-        modeGroup.addView(rbModeAdb);
-        modeGroup.addView(rbModeShell);
-        root.addView(modeGroup);
-        LinearLayout mrow = new LinearLayout(this);
-        mrow.setOrientation(LinearLayout.HORIZONTAL);
-        Button bDetect = new Button(this); bDetect.setText("检测环境"); bDetect.setAllCaps(false);
-        Button bWizard = new Button(this); bWizard.setText("配置向导"); bWizard.setAllCaps(false);
-        mrow.addView(bDetect, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        mrow.addView(bWizard, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        root.addView(mrow);
-        detectView = tv("环境检测：点“检测环境”查看当前模式与可用性", 12);
-        detectView.setPadding(dp(8), dp(8), dp(8), dp(8));
-        detectView.setBackgroundColor(0xFFFAFAFA);
-        root.addView(detectView);
-        Button bShizuku = new Button(this);
-        bShizuku.setText("Shizuku 授权并启动 daemon（App 直接调用）");
-        bShizuku.setAllCaps(false);
-        root.addView(bShizuku);
-        bShizuku.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { onShizukuStart(); }
-        });
+        // 当前状态
+        LinearLayout sc = card(root, "当前状态");
+        envSummary = tv("检测中…", 13);
+        envSummary.setTextColor(0xFF1A1C1E);
+        envSummary.setLineSpacing(dp(3), 1f);
+        envSummary.setPadding(0, dp(8), 0, dp(2));
+        sc.addView(envSummary);
+        LinearLayout srow = new LinearLayout(this);
+        srow.setOrientation(LinearLayout.HORIZONTAL);
+        srow.setPadding(0, dp(12), 0, 0);
+        Button bDetect = materialBtn("检测环境", false);
+        Button bWizard = materialBtn("配置向导", true);
+        addWeighted(srow, bDetect);
+        addWeighted(srow, bWizard);
+        sc.addView(srow);
         bDetect.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { detectEnvironment(true); }
         });
@@ -173,56 +149,94 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) { showWizard(); }
         });
 
-        TextView h2 = tv("小窗默认显示参数", 17);
-        h2.setPadding(0, dp(18), 0, 0);
-        root.addView(h2);
-        etWidth = mkNum(root, "默认宽度（像素，120-1000）", 300);
-        etX = mkNum(root, "默认左上角 X（像素）", 30);
-        etY = mkNum(root, "默认左上角 Y（像素）", 260);
-        etOpacity = mkNum(root, "不透明度（30-100）", 100);
+        // 控制方式
+        LinearLayout cc = card(root, "控制方式");
+        modeGroup = new RadioGroup(this);
+        modeGroup.setOrientation(RadioGroup.VERTICAL);
+        rbModeAuto = mkRadio("自动（推荐）", 2001);
+        rbModeRoot = mkRadio("Root · su", 2002);
+        rbModeShizuku = mkRadio("Shizuku · 本 App 直接启动", 2003);
+        rbModeAdb = mkRadio("无线调试 · adb shell", 2004);
+        rbModeShell = mkRadio("Shell · 当前已是 uid 2000", 2005);
+        modeGroup.addView(rbModeAuto);
+        modeGroup.addView(rbModeRoot);
+        modeGroup.addView(rbModeShizuku);
+        modeGroup.addView(rbModeAdb);
+        modeGroup.addView(rbModeShell);
+        cc.addView(modeGroup);
+        TextView modeHint = tv("保存后写入 control 文件，供 CLI 使用", 11);
+        modeHint.setTextColor(0xFF5F6368);
+        modeHint.setPadding(0, dp(2), 0, dp(10));
+        cc.addView(modeHint);
+        Button bShizuku = materialBtn("Shizuku 授权并启动 daemon", false);
+        bShizuku.setBackgroundTintList(ColorStateList.valueOf(0xFFD8E2FF));
+        bShizuku.setTextColor(0xFF001A41);
+        cc.addView(bShizuku, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        bShizuku.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { onShizukuStart(); }
+        });
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, dp(20), 0, 0);
-        Button save = new Button(this);
-        save.setText("保存设置");
-        save.setAllCaps(false);
-        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        lp1.setMargins(0, 0, dp(8), 0);
-        row.addView(save, lp1);
-        Button reset = new Button(this);
-        reset.setText("恢复默认");
-        reset.setAllCaps(false);
-        row.addView(reset, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        root.addView(row);
+        // 小窗设置
+        LinearLayout oc = card(root, "小窗");
+        TextView closeLbl = smallLabel("关闭小窗时");
+        oc.addView(closeLbl);
+        closeGroup = new RadioGroup(this);
+        rbHide = mkRadio("仅关闭小窗", 1001);
+        rbDestroy = mkRadio("销毁虚拟屏", 1002);
+        rbStop = mkRadio("停止应用", 1003);
+        closeGroup.addView(rbHide);
+        closeGroup.addView(rbDestroy);
+        closeGroup.addView(rbStop);
+        oc.addView(closeGroup);
+        TextView lookLbl = smallLabel("默认外观");
+        lookLbl.setPadding(0, dp(10), 0, dp(2));
+        oc.addView(lookLbl);
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        etWidth = addInput(row1, "宽度 px", 300);
+        etOpacity = addInput(row1, "透明度 %", 100);
+        oc.addView(row1);
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        etX = addInput(row2, "X", 30);
+        etY = addInput(row2, "Y", 260);
+        oc.addView(row2);
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setPadding(0, dp(12), 0, 0);
+        Button save = materialBtn("保存", true);
+        Button reset = materialBtn("恢复默认", false);
+        addWeighted(btnRow, save);
+        addWeighted(btnRow, reset);
+        oc.addView(btnRow);
+        summary = tv("", 11);
+        summary.setTextColor(0xFF5F6368);
+        summary.setPadding(0, dp(10), 0, 0);
+        oc.addView(summary);
 
-        summary = tv("", 13);
-        summary.setPadding(0, dp(14), 0, 0);
-        root.addView(summary);
-        TextView foot = tv("daemon: 127.0.0.1:17891\nOCR: 127.0.0.1:17892\n命令行查看：andcli settings", 12);
-        foot.setPadding(0, dp(18), 0, 0);
-        root.addView(foot);
-
-        TextView h3 = tv("小窗控制", 17);
-        h3.setPadding(0, dp(22), 0, 0);
-        root.addView(h3);
-        statusView = tv("daemon: 检查中…", 13);
-        statusView.setPadding(0, dp(8), 0, dp(8));
-        root.addView(statusView);
+        // 小窗控制
+        LinearLayout rc = card(root, "悬浮窗控制");
+        statusView = tv("检查中…", 12);
+        statusView.setTextColor(0xFF5F6368);
+        statusView.setPadding(0, 0, 0, dp(10));
+        rc.addView(statusView);
         LinearLayout crow1 = new LinearLayout(this);
         crow1.setOrientation(LinearLayout.HORIZONTAL);
-        Button bRefresh = new Button(this); bRefresh.setText("刷新状态"); bRefresh.setAllCaps(false);
-        Button bOpen = new Button(this); bOpen.setText("打开小窗"); bOpen.setAllCaps(false);
-        crow1.addView(bRefresh, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        crow1.addView(bOpen, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        root.addView(crow1);
+        Button bOpen = materialBtn("打开小窗", true);
+        Button bClose = materialBtn("关闭小窗", false);
+        addWeighted(crow1, bOpen);
+        addWeighted(crow1, bClose);
+        rc.addView(crow1);
         LinearLayout crow2 = new LinearLayout(this);
         crow2.setOrientation(LinearLayout.HORIZONTAL);
-        Button bClose = new Button(this); bClose.setText("关闭小窗"); bClose.setAllCaps(false);
-        Button bDestroy = new Button(this); bDestroy.setText("销毁虚拟屏"); bDestroy.setAllCaps(false);
-        crow2.addView(bClose, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        crow2.addView(bDestroy, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        root.addView(crow2);
+        crow2.setPadding(0, dp(6), 0, 0);
+        Button bDestroy = materialBtn("销毁虚拟屏", false);
+        Button bRefresh = materialBtn("刷新状态", false);
+        addWeighted(crow2, bDestroy);
+        addWeighted(crow2, bRefresh);
+        rc.addView(crow2);
+
         bRefresh.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { refreshStatus(); }
         });
@@ -235,7 +249,6 @@ public class MainActivity extends Activity {
         bDestroy.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { controlDaemon("destroy"); }
         });
-
         save.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { saveSettings(); }
         });
@@ -255,29 +268,102 @@ public class MainActivity extends Activity {
                 detectEnvironment();
             }
         });
+
+        TextView foot = tv("daemon 127.0.0.1:17891 · OCR 17892", 11);
+        foot.setTextColor(0xFF9AA0A6);
+        foot.setPadding(dp(4), dp(4), 0, 0);
+        root.addView(foot);
+
+        // 详细检测文本只放进弹窗，不在主页堆文字
+        detectView = tv("", 12);
+
         sv.addView(root);
         setContentView(sv);
+    }
+
+    LinearLayout card(LinearLayout parent, String title) {
+        MaterialCardView c = new MaterialCardView(this);
+        c.setCardBackgroundColor(Color.WHITE);
+        c.setRadius(dp(20));
+        c.setCardElevation(0);
+        c.setStrokeColor(0xFFDDE3EC);
+        c.setStrokeWidth(dp(1));
+        c.setContentPadding(dp(16), dp(14), dp(16), dp(14));
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        if (title != null) {
+            TextView t = tv(title, 14);
+            t.setTextColor(0xFF0B57D0);
+            t.setTypeface(Typeface.DEFAULT_BOLD);
+            t.setPadding(0, 0, 0, dp(4));
+            content.addView(t);
+        }
+        c.addView(content);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, 0, dp(12));
+        parent.addView(c, lp);
+        return content;
+    }
+
+    TextView smallLabel(String s) {
+        TextView t = tv(s, 12);
+        t.setTextColor(0xFF5F6368);
+        t.setPadding(0, dp(4), 0, dp(2));
+        return t;
+    }
+
+    Button materialBtn(String text, boolean filled) {
+        MaterialButton b = new MaterialButton(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        b.setCornerRadius(dp(22));
+        b.setInsetTop(0);
+        b.setInsetBottom(0);
+        b.setMinHeight(dp(42));
+        if (filled) {
+            b.setBackgroundTintList(ColorStateList.valueOf(0xFF0B57D0));
+            b.setTextColor(Color.WHITE);
+        } else {
+            b.setBackgroundTintList(ColorStateList.valueOf(Color.TRANSPARENT));
+            b.setTextColor(0xFF0B57D0);
+            b.setStrokeColor(ColorStateList.valueOf(0xFF0B57D0));
+            b.setStrokeWidth(dp(1));
+        }
+        return b;
+    }
+
+    void addWeighted(LinearLayout row, View v) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(dp(4), 0, dp(4), 0);
+        row.addView(v, lp);
+    }
+
+    EditText addInput(LinearLayout row, String hint, int value) {
+        TextInputLayout til = new TextInputLayout(this);
+        til.setHint(hint);
+        til.setBoxBackgroundMode(TextInputLayout.BOX_BACKGROUND_OUTLINE);
+        til.setBoxCornerRadii(dp(12), dp(12), dp(12), dp(12));
+        TextInputEditText e = new TextInputEditText(this);
+        e.setInputType(InputType.TYPE_CLASS_NUMBER);
+        e.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        e.setText(String.valueOf(value));
+        til.addView(e);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(dp(4), dp(2), dp(4), dp(2));
+        row.addView(til, lp);
+        return e;
     }
 
     RadioButton mkRadio(String s, int id) {
         RadioButton rb = new RadioButton(this);
         rb.setId(id);
         rb.setText(s);
-        rb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        rb.setPadding(0, dp(6), 0, dp(6));
+        rb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        rb.setTextColor(0xFF1A1C1E);
+        rb.setPadding(0, dp(2), 0, dp(2));
         return rb;
-    }
-
-    EditText mkNum(LinearLayout p, String label, int value) {
-        TextView t = tv(label, 14);
-        t.setPadding(0, dp(10), 0, dp(2));
-        p.addView(t);
-        EditText e = new EditText(this);
-        e.setInputType(InputType.TYPE_CLASS_NUMBER);
-        e.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        e.setText(String.valueOf(value));
-        p.addView(e);
-        return e;
     }
 
     void loadFields() {
@@ -343,9 +429,8 @@ public class MainActivity extends Activity {
         String a = prefs.getString("close_action", "hide");
         String label = "hide".equals(a) ? "仅关闭小窗" : ("destroy".equals(a) ? "关闭并销毁虚拟屏" : "关闭并停止应用");
         String cm = prefs.getString("control_mode", "auto");
-        summary.setText("当前保存：" + label + " · 控制 " + cm + " · 宽 " + prefs.getInt("width", 300)
-            + "px · 位置 (" + prefs.getInt("x", 30) + "," + prefs.getInt("y", 260)
-            + ") · 不透明度 " + prefs.getInt("opacity", 100) + "%");
+        summary.setText("已保存 · " + label + " · " + cm + " · "
+            + prefs.getInt("width", 300) + "px · " + prefs.getInt("opacity", 100) + "%");
     }
 
     static String readTokenFile() {
@@ -407,9 +492,9 @@ public class MainActivity extends Activity {
                     String ovText = o.optBoolean("shown", false)
                         ? "显示中 · display " + o.optInt("display", -1) + " · " + o.optInt("opacity", 100) + "%"
                         : "未显示";
-                    text = "daemon: 在线\n小窗: " + ovText + "\n虚拟屏: " + (ids.length() == 0 ? "无" : ids.toString());
+                    text = "daemon 在线 · 小窗 " + ovText + " · 虚拟屏 " + (ids.length() == 0 ? "无" : ids.toString());
                 } catch (Throwable t) {
-                    text = "daemon: 未连接\n先在 Termux 运行 andcli start 创建虚拟屏";
+                    text = "daemon 未连接 · 先在 App 启动或检查控制方式";
                 }
                 final String ft = text;
                 runOnUiThread(new Runnable() {
@@ -503,6 +588,14 @@ public class MainActivity extends Activity {
         return "auto";
     }
 
+    static String modeShort(String m) {
+        if ("root".equals(m)) return "Root";
+        if ("shizuku".equals(m)) return "Shizuku";
+        if ("adb".equals(m)) return "无线调试";
+        if ("shell".equals(m)) return "Shell";
+        return "自动";
+    }
+
     static String modeLabel(String m) {
         if ("root".equals(m)) return "Root（su → uid 2000）";
         if ("shizuku".equals(m)) return "Shizuku 免 Root（rish）";
@@ -513,9 +606,9 @@ public class MainActivity extends Activity {
 
     void onShizukuStart() {
         if (!ShizukuControl.serviceAlive()) {
-            new AlertDialog.Builder(this)
+            new com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
                 .setTitle("Shizuku 服务未运行")
-                .setMessage("请先打开 Shizuku App，让服务处于运行状态（无线调试配对或 root 启动），再回来点「Shizuku 授权并启动 daemon」。")
+                .setMessage("先打开 Shizuku 启动服务，再点此按钮授权。")
                 .setPositiveButton("知道了", null)
                 .show();
             return;
@@ -691,31 +784,15 @@ public class MainActivity extends Activity {
                     }
                     String now = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(new java.util.Date());
 
-                    card.append("当前选择：").append(modeLabel(selected)).append("\n");
-                    card.append("已保存：").append(saved).append(" · control 文件：").append(cf.isEmpty() ? "未写入" : cf)
-                        .append(" · 实际生效：").append(effective).append("\n");
-                    card.append("daemon：").append(online ? "在线" : "未连接")
-                        .append(online ? " · pid " + dpid + " · uid " + duid : "")
-                        .append("\n");
-                    card.append("可用性：").append(availability).append("\n");
-                    boolean rishOk = !rish.isEmpty() || !cliRish.isEmpty();
-                    String rishShown = !rish.isEmpty() ? rish : (cliRish.isEmpty() ? "" : cliRish + "（CLI 检测）");
-                    card.append("Shizuku App：").append(shizuku ? "✅ 已安装" + (shizukuVer.isEmpty() ? "" : " v" + shizukuVer)
-                            : (myUser != 0 ? "❌ 当前空间（user " + myUser + "）未安装" : "❌ 未安装"))
-                        .append(" · 服务：").append(shizukuSvc ? "✅ 运行中" + (shizukuSvcVer > 0 ? " v" + shizukuSvcVer : "") : "❌ 未运行/未连接")
-                        .append(" · 本 App 权限：").append(shizukuGranted ? "✅ 已授权" : "❌ 未授权").append("\n");
-                    String shizukuModeText;
-                    if (!shizuku) shizukuModeText = "❌ Shizuku 模式不可用 — App 未安装"
-                        + (myUser != 0 ? "在当前空间 user " + myUser : "");
-                    else if (!shizukuSvc) shizukuModeText = "⚠️ 服务未运行/未连接 — 先打开 Shizuku App 启动服务，再回来点「Shizuku 授权并启动 daemon」";
-                    else if (!shizukuGranted) shizukuModeText = "⚠️ 服务在运行，但本 App 未授权 — 点「Shizuku 授权并启动 daemon」申请授权";
-                    else shizukuModeText = "✅ 可用 — 本 App 已获 Shizuku 授权，可直接以 shell(2000) 启动 daemon（无需 rish）";
-                    card.append("Shizuku 模式：").append(shizukuModeText).append("\n");
-                    card.append("CLI rish（可选，Termux 用）：").append(rishShown.isEmpty() ? "未找到（不影响本 App 的 Shizuku 授权启动）" : rishShown).append("\n");
-                    card.append("无线调试：").append(wifi == 1 ? "已开启" : (wifi == 0 ? "未开启" : "未知"))
-                        .append(" · WLAN：").append(wifiConnected ? "已连接" : "未连接")
-                        .append(" · 开发者选项：").append(dev ? "已开启" : "未开启").append("\n");
-                    card.append("检测时间：").append(now);
+                    card.append("模式：").append(modeShort(selected));
+                    if (!cf.isEmpty() && !cf.equals(selected)) card.append(" · 生效 ").append(cf);
+                    card.append("\n");
+                    card.append("daemon：").append(online ? "✅ 在线 · uid " + duid : "❌ 未连接").append("\n");
+                    card.append("可用性：").append(online ? "✅ 可用（无需 root）" : availability).append("\n");
+                    card.append("Shizuku：").append(shizuku ? (shizukuSvc ? (shizukuGranted ? "✅ 已授权" : "⚠️ 未授权") : "⚠️ 服务未运行") : "❌ 未安装").append("\n");
+                    card.append("WLAN：").append(wifiConnected ? "已连接" : "未连接")
+                        .append(" · 无线调试 ").append(wifi == 1 ? "开启" : "关闭")
+                        .append(" · 检测 ").append(now);
                     summaryLine = card.toString();
 
                     detail.append("App uid: ").append(uid).append(" · 用户/空间: user ").append(myUser).append("\n");
@@ -741,21 +818,30 @@ public class MainActivity extends Activity {
                     }
                     final String finalCard = summaryLine;
                     final String finalDetail = detail.toString();
+                    String rishShown = !rish.isEmpty() ? rish : (cliRish.isEmpty() ? "" : cliRish + "（CLI）");
+                    final String finalDialog = finalCard + "\n\n"
+                        + "App uid " + uid + " · user " + myUser + "\n"
+                        + "Root/su：" + (suPath.isEmpty() ? "不可见" : suPath) + "\n"
+                        + "Shizuku：" + (shizuku ? "v" + shizukuVer : "未安装")
+                        + " · 服务 " + (shizukuSvc ? "运行中" : "未运行")
+                        + " · 授权 " + (shizukuGranted ? "是" : "否") + "\n"
+                        + "CLI rish：" + (rishShown.isEmpty() ? "未找到" : rishShown) + "\n"
+                        + "无线调试：" + (wifi == 1 ? "开" : "关") + " · WLAN " + (wifiConnected ? "已连接" : "未连接");
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
                             if (envSummary != null) envSummary.setText(finalCard);
                             if (detectView != null) detectView.setText(finalDetail);
                             if (showDialog && !isFinishing()) {
                                 final String all = finalCard + "\n\n" + finalDetail;
-                                new AlertDialog.Builder(MainActivity.this)
+                                new com.google.android.material.dialog.MaterialAlertDialogBuilder(MainActivity.this)
                                     .setTitle("环境检测结果")
-                                    .setMessage(all)
+                                    .setMessage(finalDialog)
                                     .setPositiveButton("关闭", null)
-                                    .setNeutralButton("复制", new android.content.DialogInterface.OnClickListener() {
+                                    .setNeutralButton("复制全部", new android.content.DialogInterface.OnClickListener() {
                                         @Override public void onClick(android.content.DialogInterface d, int w) {
                                             ClipboardManager cb = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
                                             if (cb != null) cb.setPrimaryClip(ClipData.newPlainText("andcli 环境检测", all));
-                                            Toast.makeText(MainActivity.this, "已复制检测结果", Toast.LENGTH_SHORT).show();
+                                            Toast.makeText(MainActivity.this, "已复制全部检测信息", Toast.LENGTH_SHORT).show();
                                         }
                                     })
                                     .show();
@@ -769,7 +855,7 @@ public class MainActivity extends Activity {
                             if (envSummary != null) envSummary.setText(err);
                             if (detectView != null) detectView.setText(err);
                             if (showDialog && !isFinishing()) {
-                                new AlertDialog.Builder(MainActivity.this).setTitle("环境检测失败")
+                                new com.google.android.material.dialog.MaterialAlertDialogBuilder(MainActivity.this).setTitle("环境检测失败")
                                     .setMessage(err).setPositiveButton("关闭", null).show();
                             }
                         }

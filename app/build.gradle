@@ -10,8 +10,8 @@ android {
         applicationId 'com.andcli'
         minSdk 29
         targetSdk 34
-        versionCode 24
-        versionName '0.17.5'
+        versionCode 25
+        versionName '0.17.6'
     }
 
     compileOptions {
@@ -55,4 +55,5 @@ dependencies {
     implementation 'com.google.mlkit:text-recognition-chinese:16.0.1'
     implementation 'dev.rikka.shizuku:api:13.1.5'
     implementation 'dev.rikka.shizuku:provider:13.1.5'
+    implementation 'com.google.android.material:material:1.12.0'
 }
