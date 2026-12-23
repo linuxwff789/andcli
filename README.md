@@ -258,3 +258,8 @@ App 的「配置向导」打开 **WizardActivity**，整个配对流程在 App �
 - 设置页顶部新增「当前状态」卡片：当前选择/已保存模式、control 文件与实际生效模式、daemon 在线状态（pid/uid）、可用性结论、无线调试/WLAN/开发者选项状态、检测时间
 - 点「检测环境」立即刷新并弹出「环境检测结果」对话框（支持复制）；App 侧直接 ping daemon 并解析 `info`，不再用字符串匹配 `ok:true`，同时带进程超时防止卡死
 - 可用性明确区分：daemon 在线可直接 CLI 调用；离线时按 adb/root/shizuku/shell/auto 给出具体原因与下一步
+
+## v0.17.3: 修复 Shizuku 已安装却显示未安装
+
+- Android 11+ 包可见性限制导致 `getPackageInfo("moe.shizuku.privileged.api")` 永远抛 NameNotFoundException；manifest 增加 `<queries><package android:name="moe.shizuku.privileged.api" /></queries>`
+- 环境检测显示 Shizuku 版本号（如 v13.6.0.r1086.2650830c），并补充常见 rish 路径（含 Shizuku Android/data 目录）；未找到 rish 时提示在 Shizuku 的「在终端应用中使用 Shizuku」中导出并放到 `~/rish`，用 `~/rish -c id` 验证

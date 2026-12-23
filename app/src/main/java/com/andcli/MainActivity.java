@@ -509,12 +509,20 @@ public class MainActivity extends Activity {
                     }
 
                     boolean shizuku = false;
+                    String shizukuVer = "";
                     try {
-                        getPackageManager().getPackageInfo("moe.shizuku.privileged.api", 0);
+                        android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo("moe.shizuku.privileged.api", 0);
                         shizuku = true;
+                        shizukuVer = pi.versionName == null ? "" : pi.versionName;
                     } catch (Throwable ignored) {}
                     String rish = "";
-                    for (String p : new String[]{"/data/local/tmp/rish", "/sdcard/rish", "/sdcard/Download/rish", "/storage/emulated/0/Download/rish", "/data/local/tmp/andcli/rish"}) {
+                    for (String p : new String[]{
+                        "/data/local/tmp/rish", "/data/local/tmp/shizuku/rish",
+                        "/sdcard/rish", "/sdcard/Download/rish", "/storage/emulated/0/Download/rish",
+                        "/storage/emulated/0/Android/data/moe.shizuku.privileged.api/files/rish",
+                        "/sdcard/Android/data/moe.shizuku.privileged.api/files/rish",
+                        "/data/local/tmp/andcli/rish"
+                    }) {
                         try { if (new File(p).exists()) { rish = p; break; } } catch (Throwable ignored) {}
                     }
 
@@ -621,8 +629,8 @@ public class MainActivity extends Activity {
                         .append("\n");
                     detail.append("可用性: ").append(availability).append("\n");
                     detail.append("Root/su(本机): ").append(suPath.isEmpty() ? "App 沙箱无法访问 su（以 CLI 检测为准）" : "找到 " + suPath).append("\n");
-                    detail.append("Shizuku: ").append(shizuku ? "App 已安装" : "App 未安装")
-                        .append("；rish: ").append(rish.isEmpty() ? "常见路径未找到(~/rish 需在 Termux 用 ~/rish -c id 验证)" : rish).append("\n");
+                    detail.append("Shizuku: ").append(shizuku ? "App 已安装" + (shizukuVer.isEmpty() ? "" : " v" + shizukuVer) : "App 未安装")
+                        .append("；rish: ").append(rish.isEmpty() ? "未找到（打开 Shizuku →「在终端应用中使用 Shizuku」按提示导出 rish，放到 ~/rish 后用 ~/rish -c id 验证）" : rish).append("\n");
                     detail.append("开发者选项: ").append(dev ? "已开启" : "未开启")
                         .append(" · 无线调试: ").append(wifi == 1 ? "已开启" : (wifi == 0 ? "未开启" : "未知"))
                         .append(" · WLAN: ").append(wifiConnected ? "已连接" : "未连接")
