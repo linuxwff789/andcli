@@ -1,287 +1,531 @@
-# andcli — AI-friendly Android UI automation CLI
+# andcli
 
-Mika-style on-device automation without `uiautomator dump`:
+**AI-friendly Android UI automation CLI with an in-process `UiAutomation` daemon.**
 
-- persistent `UiAutomation` connection in an `app_process` daemon (uid 2000 shell, no root needed if wireless-debug/Shizuku shell available; this build assumes `su` to switch to uid 2000)
-- in-process accessibility tree read: **~5–10 ms** per `observe` (vs 2–4 s for `uiautomator dump`)
-- event-driven `wait` (`--change`, `--text`, `--gone`, `--idle`) using `AccessibilityEvent` clock
-- input injection via `UiAutomation.injectInputEvent` (tap/swipe/key), text via `ACTION_SET_TEXT`
-- JSON-only output for LLM/tool use; refs (`@eN`) valid until next `observe`
+[English](#english) · [中文](#中文)
 
-## Build
+---
 
-Local: `./build.sh` (needs JDK 17+ and Android SDK platform 35 / build-tools 35.0.0).
+<a id="english"></a>
+## English
 
-CI: GitHub Actions workflow `.github/workflows/build.yml` builds `classes.dex`, packages `andcli` + `install.sh` + `classes.dex` into `andcli-dist.tar.gz`, and publishes it to a GitHub Release on `v*` tags.
+### What it is
 
-## Install
+`andcli` is a Mika-style Android UI automation toolkit:
+
+- A persistent `app_process` daemon (**uid 2000 / shell**) holds a live `UiAutomation` connection. It reads the accessibility tree in-process (**~5–10 ms** per `observe`, versus 2–4 s for `uiautomator dump`).
+- Input injection (`tap` / `swipe` / `key` / `text`) goes through `UiAutomation` / `InputManager`, with `ACTION_SET_TEXT` for CJK text.
+- All CLI responses are JSON objects with `ref` (`@eN`), semantic `hash`, `timing`, `changed`, `stable`, and explicit error codes.
+- Event-driven waits (`--change`, `--text`, `--gone`, `--idle`, `--stable`) replace fixed sleeps.
+- Virtual displays, a draggable floating preview overlay, keep-awake, ML Kit OCR, an in-APK command entry, and a Material 3 setup wizard are included.
+
+### Architecture
+
+```
+andcli App (com.andcli)
+  ├─ Shizuku SDK / bundled adb / notification pairing / MD3 settings + wizard
+  ├─ starts daemon as uid 2000 (shell) via Shizuku or adb shell
+  └─ OcrService (ML Kit Chinese + Latin, 127.0.0.1:17892)
+
+UiDaemon (app_process, uid 2000, SELinux u:r:shell:s0)
+  ├─ persistent UiAutomation (tree read / input / screenshot)
+  ├─ virtual displays, overlay, keep-awake, OCR bridge
+  └─ TCP 127.0.0.1:17891, token-authenticated JSON lines
+
+Termux CLI (~/bin/andcli, Python)
+  └─ connects to 127.0.0.1:17891 using /data/local/tmp/andcli/token
+     (no root / rish / Shizuku in Termux is required while the daemon is running)
+```
+
+### Install
+
+Release assets (from GitHub Releases): `andcli-dist.tar.gz`, `app-debug.apk`, `classes.dex`, `classes.dex.sha256`.
 
 ```sh
-# from source / downloaded dist
-sh install.sh classes.dex
-andcli start
-andcli observe
+# Install the APK (debug-signed build)
+adb install -r app-debug.apk
+# or on device with shell/root:
+# pm install -r app-debug.apk
+
+# Install CLI from the dist tarball
+tar xzf andcli-dist.tar.gz
+sh install.sh classes.dex        # installs ~/bin/andcli + classes.dex
 ```
 
-## Commands
+Requirements: Android 10+ (API 29+); a shell identity (uid 2000) via Shizuku, wireless debugging, adb shell, or root.
 
+### Start the daemon
+
+#### Option A — Shizuku, recommended rootless path (no rish, no file copying)
+
+1. Start Shizuku (for a truly rootless setup, start Shizuku via wireless debugging so its server runs as `uid=2000`; if Shizuku was started by root, the server has root capabilities and is not a rootless setup).
+2. Open the **andcli App** → **配置向导** (Setup wizard) or Settings → **Shizuku 授权并启动 daemon**.
+3. The system shows “要允许andcli使用 Shizuku吗？” → allow. The permission is granted to `com.andcli`.
+4. The App uses `IShizukuService.newProcess` to launch the daemon as `uid=2000` and writes `/data/local/tmp/andcli/{token,control,start.sh}` (control = `shizuku`).
+5. Termux CLI now works directly:
+
+```sh
+export PATH=$HOME/bin:$PATH
+export ANDCLI_NO_SU=1
+andcli info        # {"ok":true,"cmd":"info","uid":2000,...}
 ```
+
+Notes:
+- No `rish`, no root, and no Shizuku in Termux are required for normal CLI usage. Termux only reads `/data/local/tmp/andcli/token` and talks to `127.0.0.1:17891`.
+- If the daemon dies or the device reboots, Termux alone cannot restart it without root/rish/adb; open the App and press **Shizuku 授权并启动 daemon** again, then CLI resumes.
+- Do **not** copy `rish` into `com.andcli`'s private directory: Android private dirs are per-UID and Termux cannot enter them. The App's Shizuku mode does not use `rish` at all.
+
+#### Option B — Wireless-debugging pairing wizard (bundled adb, no Termux needed)
+
+1. Connect WLAN and enable Developer options + Wireless debugging.
+2. App → 配置向导 → **开始配对**. The App posts a high-priority notification with a `RemoteInput` action 「输入配对码」 and starts `NsdManager` mDNS discovery for `_adb-tls-pairing._tcp` and `_adb-tls-connect._tcp`.
+3. In system Wireless debugging tap **使用配对码配对设备** and **keep that dialog open**.
+4. Pull down the notification shade and use **输入配对码** in the notification to submit the 6-digit code. Do not return to the App to type it, or the pairing dialog closes and the code changes.
+5. `PairingReceiver` → `PairingService` runs the bundled arm64 adb (`adb pair`, `adb connect`), writes `/data/local/tmp/andcli` files and starts the daemon as `uid=2000`. Wrong/expired codes re-post the notification action for another attempt.
+
+The App contains a 64-bit adb (`jniLibs/arm64-v8a/libadb.so` and its shared library dependencies) and sets `LD_LIBRARY_PATH` to the app native library dir.
+
+#### Option C — Root / shell / Termux rish / Termux adb
+
+```sh
+# root (KernelSU/Magisk): CLI spawns daemon via su -> su 2000
+andcli start --via root
+
+# CLI-side rish (optional; Termux must be authorized in Shizuku)
+andcli start --via shizuku
+
+# wireless adb in Termux (android-tools installed and paired/connected)
+andcli start --via adb
+
+# already inside adb shell / rish (uid 2000)
+ANDCLI_NO_SU=1 andcli start --via shell
+```
+
+Optional CLI-side `rish` without root (only if you want Termux to start the daemon itself):
+```sh
+APK=$(pm path moe.shizuku.privileged.api | head -1 | cut -d: -f2)
+unzip -o -j "$APK" assets/rish assets/rish_shizuku.dex -d "$HOME"
+chmod 755 ~/rish
+chmod 400 ~/rish_shizuku.dex        # Android 14+: app_process rejects writable dex
+sed -i 's/"PKG"/"com.termux"/' ~/rish
+~/rish -c id                        # authorize Termux in Shizuku; expect uid=2000(shell)
+```
+Put both files in the same directory (Termux's own `$HOME`); set Shizuku and Termux battery optimization to unrestricted if `rish` times out.
+
+### Verify
+
+```sh
+andcli status
+andcli info
+andcli control
+```
+
+Daemon files: `/data/local/tmp/andcli/token` (auth), `control` (selected mode), `start.sh`, `daemon.pid`, `daemon.log`, `control_status.json`.
+
+### Control modes and environment
+
+App Settings and `andcli settings` persist:
+
+- `close_action`: `hide` | `destroy` | `stop_app`
+- `control_mode`: `auto` | `root` | `shizuku` | `adb` | `shell`
+- overlay defaults: `width` (120–1000), `x`, `y`, `opacity` (30–100)
+
+`auto` order in CLI: root → current shell (uid 2000) → Shizuku (`rish`) → wireless adb (`adb`). The App writes the selected mode to `/data/local/tmp/andcli/control`; CLI reads it unless overridden.
+
+| Env var | Purpose |
+|---|---|
+| `ANDCLI_DISPLAY=N` | Default display id |
+| `ANDCLI_CONTROL=auto\|root\|shizuku\|adb\|shell` | Override control file mode |
+| `ANDCLI_NO_SU=1` | Do not use `su` for auto/start; use shell |
+| `ANDCLI_ADB` / `ANDCLI_ADB_SERIAL` | adb path / serial |
+| `ANDCLI_USE_DEX=1` | Force `classes.dex` instead of APK classpath |
+| `ANDCLI_DEX` | Explicit classes.dex path |
+
+### CLI command reference
+
+```text
 andcli start | stop | status | info
-andcli observe [--max N] [--texts] [--pretty]
+andcli observe [--max N] [--texts] [--depth N] [--filter S] [--pretty] [--display N]
 andcli find <text> [--max N]
-andcli tap <x> <y> | @eN [--hold MS] [--verify]
-andcli swipe <x1> <y1> <x2> <y2> [--ms MS] [--verify]
-andcli key <back|home|recents|enter|tab|delete|esc|up|down|left|right|space|paste|wakeup|sleep|CODE> [--verify]
+andcli tap <x> <y> | tap @eN [--hold MS] [--verify] [--wait-change] [--wait-stable]
+andcli tap-text <text> [--display N] [--exact] [--find-timeout MS] [--wait-change] [--wait-stable]
+andcli swipe <x1> <y1> <x2> <y2> [--ms MS] [--verify] [--wait-change] [--wait-stable]
+andcli key <back|home|recents|enter|tab|delete|esc|up|down|left|right|space|paste|wakeup|sleep|CODE>
 andcli text <string> [--ref @eN]
 andcli launch <package> [--display N]
-andcli wait --change | --text S | --gone S | --idle [--timeout MS] [--quiet MS] [--display N]
+andcli wait --change | --text S | --gone S | --idle | --stable [--timeout MS] [--quiet MS] [--samples N] [--interval MS] [--display N]
 andcli screenshot [path] [--display N]
 andcli sh <cmdline>
-andcli vdisplay create [--width W] [--height H] [--dpi D]
-andcli vdisplay destroy <id>
-andcli vdisplay list
+andcli vdisplay create [--width W] [--height H] [--dpi D] [--idle-timeout MS]
+andcli vdisplay destroy [id|--all] | andcli vdisplay list
 andcli overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
-andcli overlay hide
-andcli overlay status
-andcli settings
+andcli overlay hide | overlay status
+andcli settings [set close_action=hide|destroy|stop_app control_mode=auto|root|shizuku|adb|shell width=300 x=30 y=260 opacity=100]
+andcli control | andcli start [--via auto|root|shizuku|adb|shell] | andcli wizard [auto|root|shizuku|adb|shell]
+andcli do '<json array>' [--file PATH] [--continue]
 andcli keepawake on | off | auto | status
 andcli ocr [--display N] [--lang chi_sim+eng] [--psm 6] [--min-conf 30] [--text-only]
-andcli stats
-andcli bench
+andcli stats | bench
 ```
 
-All screen commands accept `--display N` (or env `ANDCLI_DISPLAY`); default `0` = main screen.
+All screen commands accept `--display N` (default `0` = main screen). All commands print one JSON object; exit code is 1 when `ok=false`.
 
-## Virtual display (background automation)
+### AI-friendly behavior
+
+- `observe` returns `elements` with `ref`, `role`, `text`, `bounds`, `center`, flags (`clickable/editable/scrollable/...`), plus `focus`, `windows`, `hash`, `timing` (`total_ms/windows_ms/tree_ms/serialize_ms`). `@eN` refs are valid until the next `observe`.
+- Semantic `hash` includes only `TYPE_APPLICATION` windows (status bar / clock / notification animations do not cause false `changed`).
+- `wait --change` returns as soon as the app-window hash changes; `--quiet` is opt-in for constant-animation pages.
+- `wait --stable [--timeout 1500] [--quiet 120] [--interval 60] [--samples 2]`: samples the structural hash and relevant accessibility-event quiet time; returns `stable`, `stable_ms`, `quiet_ms`, `stable_samples`.
+- `tap/swipe/key/tap-text --wait-change` waits for the first hash change; `--wait-stable` waits for change then stability; returns timings.
+- `tap-text` loops inside the daemon until matching text appears (`--find-timeout 3000` default; `0` = single shot; up to 10000+ for slow pages), returns `polls`, `find_ms`, `inject_ms`.
+- `--verify` compares before/after hash. Input guard rejects injection with `display_not_interactive` instead of silently losing events.
+- Text entry uses `ACTION_SET_TEXT` on the focused editable node (or `--ref @eN`), with ASCII key-event and clipboard-paste fallbacks.
+- `do` executes a JSON array of daemon requests sequentially; `--continue` keeps going after a failed item.
+
+### Virtual display (background automation)
 
 ```sh
 andcli vdisplay create --width 1080 --height 2400 --dpi 356
 # -> {"ok":true,"display":6,...}
 andcli launch com.autonavi.minimap --display 6
-andcli wait --text 充电站 --display 6 --timeout 10000
+andcli tap-text 搜索 --display 6 --wait-change
 andcli observe --display 6
-andcli tap @e22 --display 6
-andcli screenshot /sdcard/Download/vd.png --display 6
+andcli screenshot ~/tmp/vd.png --display 6
 andcli vdisplay destroy 6
 ```
 
-- Created via shell helper (`DisplayManager` bound to shell context, hidden virtual-display flags, fullscreen windowing mode, local IME policy).
-- Frames are read from an `ImageReader` (throttled bitmap cache), so `screenshot --display N` works without touching the main screen.
-- App is launched with `am start --display N`; tree reads and input injection target that display only.
-- Main screen stays usable while the app runs on the virtual display.
+- Created via shell `DisplayManager` with hidden virtual-display flags, `setWindowingMode(1)`, local IME policy, and an `ImageReader` thumbnail/frame cache.
+- Apps launch with `am start --display N`; tree reads and input target that display only.
+- Max 8 virtual displays (`too_many_displays`); `--idle-timeout` auto-destroys after inactivity; `vdisplay destroy --all` cleans up and releases keep-awake.
+- Main display stays usable while the app runs in the background on a virtual display.
+- If the main screen is off, `keepawake on`/`auto` holds a `PARTIAL_WAKE_LOCK` (`andcli:keep`) and pulses per-display `userActivity`; input guards check display interactivity.
 
-## Floating preview overlay
+### Floating preview overlay
 
-打开 andcli App 可以设置小窗行为（保存后下一次 overlay show / 点击小窗 × 生效）：
+The App Settings configure overlay defaults and close behavior:
 
-- **关闭小窗时的动作**：`仅关闭小窗`（虚拟屏应用继续运行）/ `关闭小窗并销毁虚拟屏` / `关闭小窗并停止应用`（销毁虚拟屏并 force-stop 当前虚拟屏上的应用）
-- **默认宽度**（120–1000 px）、**默认位置 X/Y**、**不透明度**（30–100%）
-- `overlay show` 未传对应参数时自动使用这些默认值；`andcli settings` 可查看当前生效配置
-- 点击小窗右上角 `×` 立即关闭（修复了此前同线程等待造成的约 5 秒延迟）
+- Close action: `仅关闭小窗` (`hide`) / `销毁虚拟屏` (`destroy`) / `停止应用` (`stop_app`, force-stops the app on that virtual display after destroying it).
+- Default width (120–1000 px), top-left X/Y, opacity (30–100%).
+- `overlay show` without explicit values uses saved defaults, clamped to the screen.
+- Drag to move, bottom-right handle resizes with aspect ratio, edges snap, top-right `×` closes (**~200 ms**, no waiting deadlock).
+- `overlay status` reports `shown`, `display`, `has_frame`, `ticks`, `opacity`, `close_action`, `last_close`.
+- Live virtual-display frames are throttled (200 ms visible, 800 ms hidden); one reusable thumbnail Bitmap/Canvas per overlay.
 
 ```sh
 andcli vdisplay create
-andcli launch com.autonavi.minimap --display 6
-andcli overlay show --display 6 --x 40 --y 200 --width 270
+andcli launch com.miui.home --display 6
+andcli overlay show --display 6 --x 40 --y 200 --width 300
 andcli overlay status
 andcli overlay hide
 ```
 
-- Adds a draggable `TYPE_APPLICATION_OVERLAY` window on the main screen showing the live virtual display (updated every 250 ms).
-- Default size is 270 px wide, aspect ratio follows the virtual display; `--x/--y` set the top-left corner.
-- Top-right `×` closes the overlay; dragging moves it.
-- `overlay show` without `--display` uses the most recently created virtual display.
-- `overlay hide` removes the window; `overlay status` reports `shown`, `display`, `has_frame`, `ticks`, position and size.
-
-## Resource limits and optimizations
-
-- **Frame buffers are reused**: `ImageReader` frames are converted into a single preallocated `Bitmap` + `int[]` buffer (no per-frame allocation); conversion is throttled to 200 ms while the overlay is visible and 800 ms otherwise.
-- **Overlay thumbnails are reused**: one thumbnail `Bitmap` + `Canvas` per overlay (no per-tick `createScaledBitmap`).
-- **Virtual display cap**: max 8 (`too_many_displays` beyond that).
-- **Idle timeout**: `vdisplay create --idle-timeout MS` auto-destroys the display when unused (observe/tap/swipe/key/text/launch/screenshot/overlay touch it); reaper runs every 10 s.
-- **`vdisplay destroy --all`** destroys all displays and releases the keep-awake lock.
-- **Event-driven `wait`**: `--change/--text/--gone` only re-read the tree when accessibility events arrive (plus a 250–300 ms fallback), not on every 60 ms poll. `--change` now returns as soon as the app-window hash changes (pass `--quiet MS` only if you really need event silence; constant-animation pages no longer time out).
-- **Semantic hash**: tree hashes only include `TYPE_APPLICATION` windows, so status-bar clock/notifications/animations don't produce false `changed:true`.
-- **`tap --wait-change` / `tap-text <text> --wait-change`**: captures the hash before the action and polls until it changes (timeout configurable), returning `changed` and `wait_ms`.
-- **`tap-text` loops until found**: `tap-text <text> [--find-timeout 3000] [--exact] [--display N]` re-reads the tree in one daemon call until a matching element appears (wakes on relevant accessibility events, 150 ms fallback poll), then taps its center from that same snapshot; returns `polls`, `find_ms`, `inject_ms`. On timeout returns `text_not_found` with `polls`/`elapsed_ms`/`hint`. Use `--find-timeout 0` for single-shot, `--find-timeout 10000` for slow pages; combine with `--wait-change` or `--wait-stable`.
-- **Fast stability detection**:
-  - `wait --stable [--timeout 1500] [--quiet 120] [--interval 60] [--samples 2]` waits until the app-window tree hash stays unchanged for `samples` consecutive samples and relevant accessibility events (excluding SystemUI/notifications) have been quiet for `quiet` ms; if events keep flowing (video/live), it still accepts after `samples+1` unchanged samples.
-  - `tap/swipe/key/tap-text --wait-stable` first waits for the first change (up to `--change-timeout 600`), then runs stability detection; returns `changed`, `change_ms`, `stable`, `stable_ms`, `quiet_ms`, `stable_samples`.
-  - No fixed sleeps needed: typical UI pages settle in ~150–400 ms.
-- **`--verify`** on tap/swipe/key compares the tree hash before/after and returns `changed: true/false` (helps catch dropped injections while the display is non-interactive).
-- **Input guard**: before injecting, the daemon checks `isDisplayInteractive(displayId)` and fails with `display_not_interactive` instead of silently losing input.
-- **Text fallback**: `ACTION_SET_TEXT` → ASCII key events → clipboard paste (Ctrl+A / Ctrl+V).
-- **`stats`** shows daemon memory, keepawake, overlay and virtual displays.
-- Crash handler logs uncaught exceptions to `daemon.log`; `stop` cleans up displays/overlay/keep-awake.
-
-## Bundled APK: daemon + ML Kit OCR
-
-The repository now builds a single Android APK (`app-debug.apk`, published as `andcli.apk`) that contains:
-
-- `com.andcli.UiDaemon` — the shell-side automation daemon (tree read, input injection, virtual display, overlay, keep-awake), launchable with `CLASSPATH=<base.apk> app_process /system/bin com.andcli.UiDaemon`.
-- `com.andcli.OcrService` — a foreground service running **ML Kit Text Recognition v2 Chinese + Latin** (same engines as Mika, bundled on-device) and listening on `127.0.0.1:17892`.
-- `com.andcli.MainActivity` — starts the OCR service and shows its status.
-
-Install and use:
+### OCR
 
 ```sh
-su -c 'pm install -r andcli.apk'
-andcli start          # if com.andcli is installed, the daemon runs directly from the APK classes.dex
-andcli ocr --display 6
+andcli ocr --display 6 --text-only
+andcli ocr --display 6 --lang chi_sim+eng --psm 6 --min-conf 30
 ```
 
-`andcli ocr` sends a screenshot to the daemon, which forwards the JPEG to `127.0.0.1:17892`; if the OCR service is not running the daemon starts `com.andcli/.MainActivity` automatically. `--text-only` still works; tesseract is kept as a fallback if ML Kit is unavailable.
+- Primary engine: ML Kit Text Recognition v2 Chinese + Latin in the APK (`OcrService`, foreground service on `127.0.0.1:17892`). The daemon forwards screenshots and can auto-start the service.
+- Fallback: Termux `tesseract` if installed (`pkg install tesseract` + `chi_sim.traineddata`), parsed from TSV to text/bounds/center/confidence.
+- Typical ML Kit latency ~0.3–0.5 s; Tesseract ~0.5–4 s.
 
-## In-APK command entry (no Termux CLI required)
+### In-APK command entry
 
-Once the APK is installed and the daemon is running (`andcli start` or `app_process` as uid 2000), commands can be sent directly from shell/ADB:
-
-### 1. ContentProvider (`content call`)
-
+**ContentProvider:**
 ```sh
 content call --uri content://com.andcli/exec --method exec \
   --arg '{"cmd":"observe","display":6}'
-
-# shorthand: method = command, arg = JSON params or plain string for text/key/launch
 content call --uri content://com.andcli/exec --method text --arg '充电桩'
-content call --uri content://com.andcli/exec --method observe --arg '{"display":6}'
 ```
+Result is returned in Bundle field `result` (JSON) and `ok`.
 
-Result is returned in the Bundle field `result` (JSON string) plus boolean `ok`.
-
-### 2. Native CLI class inside the APK (`app_process`)
-
+**Native CLI class via `app_process`:**
 ```sh
 APK=$(pm path com.andcli | cut -d: -f2)
 CLASSPATH=$APK app_process /system/bin com.andcli.CliMain observe --display 6
 CLASSPATH=$APK app_process /system/bin com.andcli.CliMain tap @e12 --display 6 --verify
-CLASSPATH=$APK app_process /system/bin com.andcli.CliMain ocr --display 6 --text-only
+```
+Supports `observe find tap swipe key text launch wait screenshot ocr vdisplay overlay keepawake info stats sh exec '<json>' ping`; exit code 1 when `ok=false`.
+
+### Permissions, security, limitations
+
+- **No AccessibilityService and no App overlay permission**: the daemon runs as uid 2000 (`u:r:shell:s0`), which has `UiAutomation`, input injection, and overlay capability; `com.andcli` does **not** need the system accessibility toggle or `SYSTEM_ALERT_WINDOW`.
+- App manifest permissions: `INTERNET`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS`, `ACCESS_WIFI_STATE`, `CHANGE_WIFI_MULTICAST_STATE`, `ACCESS_NETWORK_STATE`; `ShizukuProvider` + `<queries>` for `moe.shizuku.privileged.api`.
+- Daemon requires the 32-hex token from `/data/local/tmp/andcli/token`; `CommandProvider` is restricted to UID 0 / 2000 / self and validates callers.
+- Multi-user spaces (`user 10`, 壶中界 etc.): packages are per-user; Shizuku installed only in the main space is not visible in another space. The App detection shows current `user N`.
+- Wireless debugging requires WLAN. Keep the system pairing dialog open while entering the pairing code from the notification; returning to the App changes/closes the code.
+- Main-display automation is blocked by keyguard as usual; use a virtual display for background/keyguard work.
+- Do not leave IceBox or similar input-sink apps on a virtual display (known to cause global touch blockage). Recovery: force-stop that package, `vdisplay destroy --all`, `overlay hide`, restart daemon.
+- If `Shizuku` service was started by root, processes launched via Shizuku are root, not a rootless shell; verify `shizuku_server` has `uid=2000` and `u:r:shell:s0`.
+- On this Android 14 device `IPowerManager.wakeUpWithDisplayId` is absent; if the whole device enters Dozing, wake the main screen or keep a virtual display awake.
+
+### Recent changes
+
+- **v0.17.6** — Material 3 settings + setup wizard (cards, pill buttons, compact status card, concise detection dialog, 2×2 appearance fields).
+- **v0.17.5** — real App-side Shizuku SDK integration (`ShizukuProvider`, `IShizukuService.newProcess`), App permission actually starts daemon as uid 2000; newProcess env fix; no rish needed.
+- **v0.17.4 / v0.17.3** — Shizuku package visibility fix (`<queries>`), version + rish status, multi-user note.
+- **v0.17.1 / v0.17.2** — notification RemoteInput wireless-debugging pairing, bundled arm64 adb, mDNS port discovery; environment status card and detection dialog.
+
+---
+
+<a id="中文"></a>
+## 中文
+
+### 这是什么
+
+`andcli` 是一个仿 Mika 的 Android UI 自动化工具：
+
+- 常驻 `app_process` daemon（**uid 2000 / shell**）持有持久 `UiAutomation` 连接，在进程内读取无障碍树（单次 `observe` 约 **5–10 ms**，而 `uiautomator dump` 需要 2–4 秒）。
+- 输入注入（`tap` / `swipe` / `key` / `text`）走 `UiAutomation` / `InputManager`；中文用 `ACTION_SET_TEXT`。
+- 所有 CLI 输出都是 JSON，带 `ref`（`@eN`）、语义 `hash`、`timing`、`changed`、`stable` 和明确的错误码。
+- 事件驱动等待（`--change`、`--text`、`--gone`、`--idle`、`--stable`）替代固定 `sleep`。
+- 内置虚拟屏、可拖拽悬浮小窗、保持唤醒、ML Kit OCR、APK 内命令入口和 Material 3 配置向导。
+
+### 架构
+
+```
+andcli App (com.andcli)
+  ├─ Shizuku SDK / 内置 adb / 通知配对 / MD3 设置与向导
+  ├─ 通过 Shizuku 或 adb shell 以 uid 2000(shell) 启动 daemon
+  └─ OcrService（ML Kit 中文 + 拉丁，127.0.0.1:17892）
+
+UiDaemon（app_process，uid 2000，SELinux u:r:shell:s0）
+  ├─ 持久 UiAutomation（读树 / 注入 / 截图）
+  ├─ 虚拟屏、悬浮窗、keep-awake、OCR 桥
+  └─ TCP 127.0.0.1:17891，token 鉴权的 JSON 行协议
+
+Termux CLI（~/bin/andcli，Python）
+  └─ 读取 /data/local/tmp/andcli/token 连接 127.0.0.1:17891
+     （daemon 在线时 Termux 不需要 root / rish / Shizuku）
 ```
 
-Supports: `observe find tap swipe key text launch wait screenshot ocr vdisplay overlay keepawake info stats sh exec '<json>' ping`.
-It talks to the same daemon on `127.0.0.1:17891`; exit code is 1 when `ok=false`.
+### 安装
 
-## OCR fallback (tesseract)
+GitHub Release 资产：`andcli-dist.tar.gz`、`app-debug.apk`、`classes.dex`、`classes.dex.sha256`。
 
 ```sh
-andcli ocr --display 6 --lang chi_sim+eng --psm 6 --min-conf 40
-andcli ocr --display 6 --text-only
+# 安装 APK（debug 签名包）
+adb install -r app-debug.apk
+# 或在设备上：
+# pm install -r app-debug.apk
+
+# 安装 CLI（从 dist 包）
+tar xzf andcli-dist.tar.gz
+sh install.sh classes.dex        # 安装 ~/bin/andcli + classes.dex
 ```
 
-- Takes a screenshot through the daemon (main screen or virtual display), then runs Termux `tesseract` on the device and parses TSV output into lines with `text`, `conf`, `bounds`, `center`.
-- Use the returned `center` coordinates with `andcli tap <x> <y> --display N`.
-- Requires `pkg install tesseract` and `chi_sim.traineddata` in `$PREFIX/share/tessdata/` (download from `tesseract-ocr/tessdata_fast`).
-- Typical latency: ~0.5–4 s per full-screen 1080×2400 image (depends on content/PSM); use it as a fallback when the accessibility tree lacks text (WebView, canvas, Flutter, games, FLAG_SECURE pages with screenshots).
-- Other OCR options: ML Kit bundled Chinese/Latin (best speed/accuracy, but needs an APK/Android context + native libs, Mika's approach), PaddleOCR/RapidOCR ONNX (good Chinese accuracy, heavier runtime), cloud/vision LLM (network + cost).
+要求：Android 10+（API 29+）；具备 shell 身份（uid 2000）：Shizuku、无线调试、adb shell 或 root 均可。
 
-## Lock screen / screen off behavior
+### 启动 daemon
 
-### `keepawake` (prevent system sleep when screen is off)
+#### 方式 A — Shizuku（推荐免 root 路径，不需要 rish，不复制任何私有目录文件）
+
+1. 启动 Shizuku。要做到**真正免 root**，需要让 Shizuku 通过无线调试启动，使 `shizuku_server` 以 `uid=2000` 运行；如果 Shizuku 是用 root 启动的，它拉起的进程带 root 属性，不算纯免 root。
+2. 打开 **andcli App** →「配置向导」或设置页 → **「Shizuku 授权并启动 daemon」**。
+3. 系统弹出「要允许 andcli 使用 Shizuku 吗？」→ 允许。权限授予 `com.andcli`。
+4. App 通过 `IShizukuService.newProcess` 以 `uid=2000` 启动 daemon，并写入 `/data/local/tmp/andcli/{token,control,start.sh}`（control=`shizuku`）。
+5. 之后 Termux CLI 直接可用：
 
 ```sh
-andcli keepawake status   # {"mode":"auto","held":true,"vdisplays":1}
-andcli keepawake on       # always hold a PARTIAL_WAKE_LOCK
-andcli keepawake off      # release it (allow normal sleep)
-andcli keepawake auto     # default: hold while any virtual display exists
+export PATH=$HOME/bin:$PATH
+export ANDCLI_NO_SU=1
+andcli info        # {"ok":true,"cmd":"info","uid":2000,...}
 ```
 
-- `auto` (default) acquires `PARTIAL_WAKE_LOCK` (`andcli:keep`, uid 2000) whenever at least one virtual display exists, and releases it when the last virtual display is destroyed.
-- With the lock held, pressing power turns the panel off (`screenState=SCREEN_STATE_OFF`) but the system stays `mWakefulness=Awake`, the virtual display group stays interactive, and `tap` / `key` / `swipe` on the virtual display still work.
-- Use `keepawake off` if you want the device to sleep normally; `keepawake on` forces it on even without a virtual display.
-- Battery cost: a partial wake lock keeps the CPU from suspending while held.
+说明：
+- 日常使用 CLI 不需要 Termux 有 rish、root 或 Shizuku；Termux 只读 `/data/local/tmp/andcli/token` 并连接 `127.0.0.1:17891`。
+- daemon 挂掉或设备重启后，Termux 在没有 root/rish/adb 时无法自己拉起 daemon：打开 App 再点「Shizuku 授权并启动 daemon」，CLI 即恢复。
+- **不要**把 `rish` 放进 `com.andcli` 的私有目录：Android 私有目录按 UID 隔离，Termux 进不去。App 的 Shizuku 模式完全不用 rish。
 
+#### 方式 B — 无线调试通知配对向导（内置 adb，不需要 Termux）
 
+1. 连接 WLAN，开启开发者选项和无线调试。
+2. App →「配置向导」→ **「开始配对」**。App 发布带 `RemoteInput`「输入配对码」的高优先级常驻通知，并启动 `NsdManager` mDNS 发现 `_adb-tls-pairing._tcp` / `_adb-tls-connect._tcp`，随后跳到无线调试设置。
+3. 在系统「无线调试」里点 **「使用配对码配对设备」**，**保持弹窗打开**。
+4. 下拉通知栏，点「输入配对码」在通知里填入 6 位配对码。**不要回到 App 里输入**，否则弹窗关闭、配对码会变。
+5. `PairingReceiver` → `PairingService` 调用 APK 内置 arm64 adb（`adb pair` / `adb connect`），写入 `/data/local/tmp/andcli` 并以 `uid=2000` 启动 daemon。配对码错误/过期会保留通知，可重新在通知栏输入。
 
-- Virtual displays are kept awake with a per-display `IPowerManager.userActivity(displayId, uptime, EVENT_TOUCH, 0)` pulse every 4 s (Mika `DisplayAwake` approach), started on `vdisplay create` and stopped on destroy.
-- Before injecting input or launching an app on a virtual display, the daemon checks whether the main screen is interactive and waits ~500 ms after a per-display wake if available.
-- On this Android 14 device `IPowerManager` has no `wakeUpWithDisplayId`; only `wakeUp/4` (which lights the main screen) exists, so it is not used.
-- Verified with the keyguard showing (`isKeyguardShowing=true`, screen awake): `observe` / `tap` / `key` / `wait` / `screenshot` on the virtual display all work; the main screen (`--display 0`) only sees the keyguard.
-- If the device fully enters Dozing (screen off), Android 14 has no way to wake only the virtual display group; input may be dropped until the main screen wakes. On Android 16+ the daemon will use `wakeUpWithDisplayId` automatically if the device exposes it.
-- For main-display automation (`--display 0`), the keyguard blocks app interaction as usual; use a virtual display for lock-screen/background work.
+内置 adb 位于 `jniLibs/arm64-v8a/libadb.so`（含共享库依赖），运行时设置 `LD_LIBRARY_PATH` 为 App 的 nativeLibraryDir。
 
-All commands print a single JSON object; exit code 1 when `ok=false`.
-
-## Notes
-
-- `observe` returns `elements` with `ref`, `role`, `text`, `bounds`, `center`, flags (`clickable/editable/scrollable/...`), plus `focus`, `windows`, `hash`, and `timing` (`total_ms/windows_ms/tree_ms/serialize_ms`).
-- `tap @eN` resolves against the last `observe` snapshot.
-- `text` uses `ACTION_SET_TEXT` on the focused editable node (or `--ref @eN`), so Chinese/CJK works without an IME; ASCII falls back to injected key events.
-- Requires Android 10+ (API 29+) and shell uid 2000. On rooted devices the CLI starts the daemon with `su -c 'su 2000 -c ...'`.
-
-## v0.14.0 additions
-
-- App settings also include a **小窗控制** panel: daemon status, open / close overlay, destroy virtual display, refresh
-- `andcli settings set close_action=hide|destroy|stop_app width=300 x=30 y=260 opacity=100`
-- `overlay reload` / `overlay_reload` applies opacity + close action to the currently shown overlay live
-- `overlay status` now returns `opacity`, `close_action`, `last_close`
-- Overlay touch: drag to move, bottom-right handle to resize (aspect kept), edges snap, top-right `×` closes instantly
-- `observe --depth N --filter TEXT`; daemon launch returns `app_disabled` for frozen packages
-- Daemon requires token in `/data/local/tmp/andcli/token`; provider is restricted to shell/root/self
-- Window shutdown hook cleans up overlays/virtual displays on normal daemon exit
-- `andcli do '<json array>'` / `--file` runs a batch of daemon requests; `ANDCLI_NO_SU=1` (or running as uid 2000) skips `su` for shell/adb launches
-
-## Control modes (root / rootless)
-
-App 设置页和 `andcli settings` 都可以配置 `control_mode`：
-
-- `auto`（默认）：root 可用则走 root；否则依次尝试 Shizuku（`rish`）、无线 ADB（`adb`）、当前 shell
-- `root`：`su -> uid 2000` 启动 daemon
-- `shizuku`：通过 `rish -c ...` 以 shell 身份启动（免 root；需安装 Shizuku 并把 `rish` 放到 `~/rish`/PATH）
-- `adb`：通过 `adb shell ...` 以 shell 身份启动（免 root；需 Termux 安装 android-tools 并 `adb pair/connect`）
-- `shell`：当前已是 uid 2000（adb shell/rish 内）时直接启动
-
-App 保存设置时会写 `/data/local/tmp/andcli/control`；CLI 启动前读取该文件（或 `ANDCLI_CONTROL=...` 覆盖）。查看检测结果：
+#### 方式 C — Root / shell / Termux rish / Termux adb
 
 ```sh
+# root（KernelSU/Magisk）：CLI 通过 su -> su 2000 启动 daemon
+andcli start --via root
+
+# CLI 侧 rish（可选；需在 Shizuku 中授权 Termux）
+andcli start --via shizuku
+
+# Termux 里安装了 android-tools 并已 pair/connect 无线调试
+andcli start --via adb
+
+# 已在 adb shell / rish 内（uid 2000）
+ANDCLI_NO_SU=1 andcli start --via shell
+```
+
+可选：无 root 导出 CLI 侧 rish（只在想让 Termux 自己启动 daemon 时需要）：
+```sh
+APK=$(pm path moe.shizuku.privileged.api | head -1 | cut -d: -f2)
+unzip -o -j "$APK" assets/rish assets/rish_shizuku.dex -d "$HOME"
+chmod 755 ~/rish
+chmod 400 ~/rish_shizuku.dex        # Android 14+：app_process 不能加载可写 dex
+sed -i 's/"PKG"/"com.termux"/' ~/rish
+~/rish -c id                        # 在 Shizuku 中授权 Termux；期望 uid=2000(shell)
+```
+两个文件必须放在同一目录（Termux 自己的 `$HOME`）；若 `rish` 超时，把 Shizuku 和 Termux 的电池优化设为「无限制」。
+
+### 验证
+
+```sh
+andcli status
+andcli info
 andcli control
-andcli start --via auto|root|shizuku|adb|shell
 ```
-- App 的「免 Root 控制方式」区域带**检测环境**与**配置向导**：检测 App uid、su 路径、Shizuku 安装/rish 常见路径、无线调试开关、control 文件、daemon 状态；向导提供 Root/Shizuku/无线 ADB/shell 的分步命令并可一键复制；`andcli wizard [mode]` 输出同样向导，`andcli control` 返回 `hints/recommended`。
 
-## v0.17.1: in-app wireless-debugging wizard (notification pairing, no Termux needed)
+daemon 文件：`/data/local/tmp/andcli/token`（鉴权）、`control`（当前模式）、`start.sh`、`daemon.pid`、`daemon.log`、`control_status.json`。
 
-App 的「配置向导」打开 **WizardActivity**，整个配对流程在 App 和系统通知栏里完成：
+### 控制模式与环境变量
 
-1. 开发者选项：显示开关状态，按钮直接打开「关于手机」/「开发者选项」
-2. 无线调试：显示 `adb_wifi_enabled` 状态，按钮直接跳到开发者选项并高亮「无线调试」（或打开 WLAN 设置）
-3. 通知栏输入配对码（仿 Mika，**不要在 App 里输入配对码**，否则离开系统配对弹窗后配对码会变）：
-   - 点「开始配对并打开无线调试」：请求通知权限、发布带 `RemoteInput`「输入配对码」动作的高优先级常驻通知、启动 mDNS（`_adb-tls-pairing._tcp` / `_adb-tls-connect._tcp`）自动发现端口，然后跳到开发者选项
-   - 在「无线调试」里点「使用配对码配对设备」，**保持弹窗开着**
-   - 下拉通知栏，点「输入配对码」，在通知里填入系统显示的 6 位配对码（`PairingReceiver` 接收 `RemoteInput` 结果，`PairingService` 前台服务执行配对）
-   - `adb pair` 失败（配对码错/过期）会保留通知并允许再次在通知栏输入；配对成功后自动等待 mDNS 发现连接端口，执行 `adb connect`，通过 `adb shell` 写入 token/start.sh 并以 shell(uid 2000) 启动 daemon，最后把 `control_mode` 设为 `adb`
-   - 所有 adb 调用使用 APK 内置的 arm64 adb（`jniLibs/arm64-v8a/libadb.so` 及依赖）
+App 设置页和 `andcli settings` 可配置：
 
-前置条件：手机需连接 WLAN 才能开启无线调试；配对时保持系统「使用配对码配对设备」弹窗开启。可随时点「停止配对」清除通知并停止发现。
+- `close_action`：`hide` | `destroy` | `stop_app`
+- `control_mode`：`auto` | `root` | `shizuku` | `adb` | `shell`
+- 小窗默认参数：`width`（120–1000）、`x`、`y`、`opacity`（30–100）
 
-## v0.17.2: 设置页环境检测卡片与结果弹窗
+CLI `auto` 顺序：root → 当前 shell(uid 2000) → Shizuku(`rish`) → 无线 adb(`adb`)。App 保存设置时写 `/data/local/tmp/andcli/control`，CLI 读取该文件（可用环境变量覆盖）。
 
-- 设置页顶部新增「当前状态」卡片：当前选择/已保存模式、control 文件与实际生效模式、daemon 在线状态（pid/uid）、可用性结论、无线调试/WLAN/开发者选项状态、检测时间
-- 点「检测环境」立即刷新并弹出「环境检测结果」对话框（支持复制）；App 侧直接 ping daemon 并解析 `info`，不再用字符串匹配 `ok:true`，同时带进程超时防止卡死
-- 可用性明确区分：daemon 在线可直接 CLI 调用；离线时按 adb/root/shizuku/shell/auto 给出具体原因与下一步
+| 环境变量 | 作用 |
+|---|---|
+| `ANDCLI_DISPLAY=N` | 默认 display id |
+| `ANDCLI_CONTROL=auto\|root\|shizuku\|adb\|shell` | 覆盖 control 文件中的模式 |
+| `ANDCLI_NO_SU=1` | 禁止自动流程使用 `su`，走 shell |
+| `ANDCLI_ADB` / `ANDCLI_ADB_SERIAL` | 指定 adb 路径 / 序列号 |
+| `ANDCLI_USE_DEX=1` | 强制用 `classes.dex` 而非 APK 类路径 |
+| `ANDCLI_DEX` | 指定 classes.dex 路径 |
 
-## v0.17.3: 修复 Shizuku 已安装却显示未安装
+### CLI 命令参考
 
-- Android 11+ 包可见性限制导致 `getPackageInfo("moe.shizuku.privileged.api")` 永远抛 NameNotFoundException；manifest 增加 `<queries><package android:name="moe.shizuku.privileged.api" /></queries>`
-- 环境检测显示 Shizuku 版本号（如 v13.6.0.r1086.2650830c），并补充常见 rish 路径（含 Shizuku Android/data 目录）；未找到 rish 时提示在 Shizuku 的「在终端应用中使用 Shizuku」中导出并放到 `~/rish`，用 `~/rish -c id` 验证
+```text
+andcli start | stop | status | info
+andcli observe [--max N] [--texts] [--depth N] [--filter S] [--pretty] [--display N]
+andcli find <text> [--max N]
+andcli tap <x> <y> | tap @eN [--hold MS] [--verify] [--wait-change] [--wait-stable]
+andcli tap-text <text> [--display N] [--exact] [--find-timeout MS] [--wait-change] [--wait-stable]
+andcli swipe <x1> <y1> <x2> <y2> [--ms MS] [--verify] [--wait-change] [--wait-stable]
+andcli key <back|home|recents|enter|tab|delete|esc|up|down|left|right|space|paste|wakeup|sleep|CODE>
+andcli text <string> [--ref @eN]
+andcli launch <package> [--display N]
+andcli wait --change | --text S | --gone S | --idle | --stable [--timeout MS] [--quiet MS] [--samples N] [--interval MS] [--display N]
+andcli screenshot [path] [--display N]
+andcli sh <cmdline>
+andcli vdisplay create [--width W] [--height H] [--dpi D] [--idle-timeout MS]
+andcli vdisplay destroy [id|--all] | andcli vdisplay list
+andcli overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
+andcli overlay hide | overlay status
+andcli settings [set close_action=hide|destroy|stop_app control_mode=auto|root|shizuku|adb|shell width=300 x=30 y=260 opacity=100]
+andcli control | andcli start [--via auto|root|shizuku|adb|shell] | andcli wizard [auto|root|shizuku|adb|shell]
+andcli do '<json array>' [--file PATH] [--continue]
+andcli keepawake on | off | auto | status
+andcli ocr [--display N] [--lang chi_sim+eng] [--psm 6] [--min-conf 30] [--text-only]
+andcli stats | bench
+```
 
-## v0.17.4: Shizuku 状态置顶 + rish 路径合并 CLI 检测 + 当前空间说明
+所有屏幕命令接受 `--display N`（默认 `0` 主屏）。所有命令输出单个 JSON 对象；`ok=false` 时退出码为 1。
 
-- 顶部状态卡片增加 Shizuku App 安装状态/版本、rish 路径（App 可见路径或 CLI 检测到 ~/rish）、Shizuku 模式可用性结论
-- 区分“App 已安装”和“rish 已导出”：装了 Shizuku 但没 rish 时显示暂不可启动及导出方法
-- 检测显示当前用户/空间（user N），多空间下提示当前空间未安装 Shizuku，避免主空间已安装但当前空间看不见
-- 无需 root 导出 rish：直接从 `pm path moe.shizuku.privileged.api` 的 APK 里 `unzip -j ... assets/rish assets/rish_shizuku.dex -d ~`，改 `RISH_APPLICATION_ID=com.termux`，`chmod 400 ~/rish_shizuku.dex`
+### AI 友好行为
 
-## v0.17.5: 真正的 App 侧 Shizuku（权限给 andcli，不再依赖 rish/私有目录）
+- `observe` 返回 `elements`（`ref`、`role`、`text`、`bounds`、`center`、`clickable/editable/scrollable` 等）、`focus`、`windows`、`hash`、`timing`。`@eN` 仅在下一次 `observe` 前有效。
+- 语义 `hash` 只包含 `TYPE_APPLICATION` 窗口（状态栏时钟/通知动画不会造成假 `changed`）。
+- `wait --change` 在应用窗口 hash 变化时立即返回；持续动画页面才需要 `--quiet`。
+- `wait --stable [--timeout 1500] [--quiet 120] [--interval 60] [--samples 2]`：结构 hash 连续稳定且相关无障碍事件静默；返回 `stable/stable_ms/quiet_ms/stable_samples`。
+- `tap/swipe/key/tap-text --wait-change` 首次等待 hash 变化；`--wait-stable` 变化后再等稳定；返回 `changed/change_ms/stable/stable_ms`。
+- `tap-text` 在 daemon 内循环查找直到文字出现（`--find-timeout` 默认 3000，0 为单次，慢页面可调大），返回 `polls/find_ms/inject_ms`。
+- `--verify` 比较操作前后 hash；输入前检查 `display_not_interactive`，避免静默丢事件。
+- 文本输入对聚焦可编辑节点用 `ACTION_SET_TEXT`（或 `--ref @eN`），支持中文；ASCII 回退到按键事件，再回退剪贴板粘贴。
+- `do` 顺序执行 JSON 数组请求；`--continue` 失败也继续。
 
-- App 集成 Shizuku SDK（`dev.rikka.shizuku:api/provider 13.1.5` + `ShizukuProvider`），App 自己作为 Shizuku 客户端
-- 设置页新增「Shizuku 授权并启动 daemon（App 直接调用）」按钮：运行时弹「要允许 andcli 使用 Shizuku 吗？」，授权后通过 `IShizukuService.newProcess` 以 shell 启动 daemon；不再需要 rish，也不需要把文件复制到任何 App 私有目录
-- 状态卡显示 Shizuku 服务版本、本 App 授权状态、Shizuku 模式可用性；Termux 的 rish 仅作为 CLI 可选启动路径单独显示
-- 修复 Shizuku newProcess 环境：环境参数传 null 继承服务器完整环境（否则子进程启动后立即退出）
-- 实测（Shizuku 服务由 shell uid 2000 启动，模拟无线调试无 root）：App 授权后用 Shizuku 启动 daemon，daemon `uid=2000`、`u:r:shell:s0`、`ppid=1` 常驻；CLI `ANDCLI_NO_SU=1 ANDCLI_CONTROL=shizuku` 完成 info / vdisplay / launch / observe / screenshot / tap-text
+### 虚拟屏（后台自动化）
 
-## v0.17.6: Material 3 设置页与连接向导（减文字、卡片化）
+```sh
+andcli vdisplay create --width 1080 --height 2400 --dpi 356
+# -> {"ok":true,"display":6,...}
+andcli launch com.autonavi.minimap --display 6
+andcli tap-text 搜索 --display 6 --wait-change
+andcli observe --display 6
+andcli screenshot ~/tmp/vd.png --display 6
+andcli vdisplay destroy 6
+```
 
-- 引入 `com.google.android.material:material 1.12.0` 与 `Theme.Material3.Light.NoActionBar`（自定义主题 `Theme.Andcli`），设置页/连接向导改为 MD3 卡片、胶囊按钮、圆角输入框、统一配色 `#F7F8FC` / `#0B57D0`
-- 设置页顶部「当前状态」卡片压缩为 5 行关键状态；检测结果弹窗只展示摘要+关键字段，完整检测信息通过「复制全部」获取
-- 控制方式/关闭动作选项缩短为一句话；小窗外观改为 2×2 输入框；详细检测文本不再堆在主页
-- 连接向导改为 Shizuku / 无线调试 / 开发者选项三张卡片，步骤压缩为 3 行；增加「Shizuku 授权并启动 daemon」一键按钮
+- 通过 shell 身份调用隐藏 `DisplayManager` 创建虚拟屏（`TRUSTED|OWN_DISPLAY_GROUP|ALWAYS_UNLOCKED|OWN_FOCUS|STEAL_TOP_FOCUS_DISABLED`、windowing mode 1、本地 IME 策略）；帧从 `ImageReader` 缓存。
+- App 用 `am start --display N` 启动；读树和输入只作用于该 display。
+- 最多 8 个虚拟屏（超出 `too_many_displays`）；`--idle-timeout` 空闲自动销毁；`vdisplay destroy --all` 清理并释放 keep-awake。
+- 虚拟屏在后台运行时主屏仍可正常使用。
+- 主屏熄屏时用 `keepawake on/auto` 持有 `PARTIAL_WAKE_LOCK`（`andcli:keep`）并给虚拟屏发 `userActivity`；输入前有可交互检查。
+
+### 悬浮小窗
+
+App 设置页可配置小窗默认参数和关闭动作：
+
+- 关闭动作：`仅关闭小窗`（hide）/ `销毁虚拟屏`（destroy）/ `停止应用`（stop_app，销毁虚拟屏后 force-stop 该应用）
+- 默认宽度（120–1000 px）、左上角 X/Y、不透明度（30–100%）
+- `overlay show` 未传参数时使用默认值，并按屏幕范围钳制
+- 拖动移动、右下角把手等比缩放、边缘吸附、右上角 `×` 立即关闭（约 200 ms，无等待死锁）
+- `overlay status` 返回 `shown/display/has_frame/ticks/opacity/close_action/last_close`
+- 画面刷新节流：显示时 200 ms、隐藏时 800 ms；复用单个缩略图 Bitmap/Canvas
+
+```sh
+andcli vdisplay create
+andcli launch com.miui.home --display 6
+andcli overlay show --display 6 --x 40 --y 200 --width 300
+andcli overlay status
+andcli overlay hide
+```
+
+### OCR
+
+```sh
+andcli ocr --display 6 --text-only
+andcli ocr --display 6 --lang chi_sim+eng --psm 6 --min-conf 30
+```
+
+- 主引擎：APK 内 ML Kit Text Recognition v2 中文 + 拉丁（`OcrService`，前台服务监听 `127.0.0.1:17892`）；daemon 转发截图，服务未运行时可自动启动。
+- 回退：Termux `tesseract`（需 `pkg install tesseract` 和 `chi_sim.traineddata`），解析 TSV 为 text/bounds/center/conf。
+- 典型耗时：ML Kit 约 0.3–0.5 s；Tesseract 约 0.5–4 s。
+
+### APK 内命令入口
+
+**ContentProvider：**
+```sh
+content call --uri content://com.andcli/exec --method exec \
+  --arg '{"cmd":"observe","display":6}'
+content call --uri content://com.andcli/exec --method text --arg '充电桩'
+```
+返回 Bundle 字段 `result`（JSON）和 `ok`。
+
+**`app_process` 直接调用 APK 内 CLI：**
+```sh
+APK=$(pm path com.andcli | cut -d: -f2)
+CLASSPATH=$APK app_process /system/bin com.andcli.CliMain observe --display 6
+CLASSPATH=$APK app_process /system/bin com.andcli.CliMain tap @e12 --display 6 --verify
+```
+支持 `observe find tap swipe key text launch wait screenshot ocr vdisplay overlay keepawake info stats sh exec '<json>' ping`；`ok=false` 退出码 1。
+
+### 权限、安全与限制
+
+- **不需要无障碍服务，也不需要 App 悬浮窗权限**：daemon 以 `uid=2000`（`u:r:shell:s0`）运行，具备 `UiAutomation`、输入注入和悬浮窗能力；`com.andcli` App 不需要打开系统无障碍开关，也不需要 `SYSTEM_ALERT_WINDOW`。
+- App manifest 权限：`INTERNET`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_SPECIAL_USE`、`POST_NOTIFICATIONS`、`ACCESS_WIFI_STATE`、`CHANGE_WIFI_MULTICAST_STATE`、`ACCESS_NETWORK_STATE`；`ShizukuProvider` + `<queries>` 查询 `moe.shizuku.privileged.api`。
+- daemon 需要 `/data/local/tmp/andcli/token` 的 32 位 hex token；`CommandProvider` 仅允许 UID 0 / 2000 / 自身并校验调用方。
+- 多用户/空间（`user 10`、壶中界等）：包按用户隔离；主空间安装的 Shizuku 在另一个空间不可见。App 检测会显示当前 `user N`。
+- 无线调试需要连接 WLAN；在通知栏输入配对码时保持系统配对弹窗打开，不要返回 App。
+- 主屏自动化仍受锁屏限制；后台/锁屏场景用虚拟屏。
+- 不要把 IceBox 等残留输入通道的应用留在虚拟屏上（会阻塞全局触摸）。恢复：force-stop 对应包、`vdisplay destroy --all`、`overlay hide`，必要时重启 daemon。
+- 如果 Shizuku 服务由 root 启动，通过它拉起的进程带 root 属性，不是真免 root；请确认 `shizuku_server` 为 `uid=2000`、`u:r:shell:s0`。
+- 该 Android 14 设备没有 `IPowerManager.wakeUpWithDisplayId`；整机进入 Dozing 后需点亮主屏或使用 keep-awake。
+
+### 近期更新
+
+- **v0.17.6** — Material 3 设置页与配置向导（卡片、胶囊按钮、精简状态卡、检测弹窗摘要化、外观 2×2 输入框）。
+- **v0.17.5** — App 集成真实 Shizuku SDK（`ShizukuProvider`、`IShizukuService.newProcess`），App 授权后直接以 uid 2000 启动 daemon；修复 newProcess 环境继承；不需要 rish。
+- **v0.17.4 / v0.17.3** — Shizuku 包可见性修复（`<queries>`）、版本号与 rish 状态、多空间提示。
+- **v0.17.1 / v0.17.2** — 通知栏 `RemoteInput` 无线调试配对、内置 arm64 adb、mDNS 端口发现；环境检测状态卡与结果弹窗。

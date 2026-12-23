@@ -378,7 +378,7 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
         if not su_ok:
             hints.append("root: 未找到可用 su；需 KernelSU/Magisk 并授权 Termux")
         if not rish:
-            hints.append("shizuku: 未找到 rish；安装并启动 Shizuku 后把 rish 放到 ~/rish 或 PATH，验证 ~/rish -c id")
+            hints.append("shizuku: 未找到 rish（CLI 侧启动用；免 rish 可在 andcli App 里用 Shizuku 授权启动 daemon）")
         if not adb:
             hints.append("adb: 未找到 adb；在 Termux 执行 pkg install android-tools 并 adb pair/connect 无线调试")
         if uid != 2000:
@@ -416,9 +416,9 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
     if cmd == "wizard":
         m = pos[0] if pos else (read_control_mode() or "auto")
         guides = {
-            "auto": "auto mode order: root -> current shell(uid 2000) -> Shizuku(rish) -> wireless ADB(adb)\n1) andcli control\n2) pick a recommended mode and open wizard: andcli wizard root|shizuku|adb|shell\n3) switch: andcli stop; andcli start --via <mode>",
+            "auto": "auto mode order: root -> current shell(uid 2000) -> Shizuku(rish) -> wireless ADB(adb)\nNote: if daemon was started by andcli App via Shizuku, Termux CLI needs no root/rish; just run andcli info\n1) andcli control\n2) pick a recommended mode and open wizard: andcli wizard root|shizuku|adb|shell\n3) switch: andcli stop; andcli start --via <mode>",
             "root": "Root mode:\n1) KernelSU/Magisk grant root to Termux\n2) andcli settings set control_mode=root\n3) andcli control  (resolved: root)\n4) andcli stop; andcli start --via root",
-            "shizuku": "Shizuku mode (no root):\n1) install and start Shizuku (wireless debugging pairing)\n2) export rish to ~/rish; chmod +x ~/rish\n3) ~/rish -c id   # expect uid=2000(shell)\n4) andcli settings set control_mode=shizuku\n5) andcli stop; andcli start --via shizuku\n6) andcli control  (resolved: shizuku)",
+            "shizuku": "Shizuku mode (no root):\nPreferred (App-side, no rish needed):\n1) start Shizuku (wireless debugging pairing or root)\n2) open andcli App -> configuration wizard -> Shizuku 授权并启动 daemon\n3) grant Shizuku permission to com.andcli; daemon starts as uid=2000\n4) Termux CLI works directly (ANDCLI_NO_SU=1), no root/rish/Shizuku required\nOptional CLI-side rish:\n1) authorize Termux in Shizuku; extract assets/rish + assets/rish_shizuku.dex from Shizuku APK into ~/\n2) chmod +x ~/rish; chmod 400 ~/rish_shizuku.dex; set RISH_APPLICATION_ID=com.termux\n3) ~/rish -c id  # uid=2000(shell)\n4) andcli stop; andcli start --via shizuku",
             "adb": "Wireless ADB mode (no root):\n1) enable Developer options -> Wireless debugging (same Wi-Fi)\n2) Termux: pkg install android-tools\n3) adb pair IP:PAIR_PORT (code); adb connect IP:DEBUG_PORT; adb devices\n4) andcli settings set control_mode=adb\n5) andcli stop; andcli start --via adb\n6) andcli control  (resolved: adb)",
             "shell": "Shell mode:\n1) run inside adb shell or ~/rish (uid 2000)\n2) ANDCLI_NO_SU=1 andcli start --via shell\n3) andcli control  (uid=2000, resolved: shell)",
         }
