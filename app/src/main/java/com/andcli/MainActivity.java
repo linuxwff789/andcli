@@ -58,6 +58,7 @@ public class MainActivity extends AppCompatActivity {
     TextView statusView;
     TextView detectView;
     TextView envSummary;
+    boolean loadingFields = false;
 
     final Shizuku.OnRequestPermissionResultListener shizukuPermListener = new Shizuku.OnRequestPermissionResultListener() {
         @Override public void onRequestPermissionResult(final int requestCode, final int grantResult) {
@@ -161,6 +162,18 @@ public class MainActivity extends AppCompatActivity {
         modeGroup.addView(rbModeShizuku);
         modeGroup.addView(rbModeAdb);
         modeGroup.addView(rbModeShell);
+        modeGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            @Override public void onCheckedChanged(RadioGroup group, int checkedId) {
+                if (loadingFields) return;
+                String cm = selectedControlMode();
+                prefs.edit().putString("control_mode", cm).commit();
+                updateSummary();
+                if (envSummary != null) envSummary.setText("当前模式：" + modeShort(cm) + "\n正在切换…");
+                String ca = prefs.getString("close_action", "hide");
+                syncSettingsToRuntime(cm, ca, prefs.getInt("width", 300), prefs.getInt("x", 30),
+                    prefs.getInt("y", 260), prefs.getInt("opacity", 100), true);
+            }
+        });
         cc.addView(modeGroup);
         TextView modeHint = tv("保存后写入 control 文件，供 CLI 使用", 11);
         modeHint.setTextColor(0xFF5F6368);
@@ -255,7 +268,7 @@ public class MainActivity extends AppCompatActivity {
                 prefs.edit().putString("close_action", "hide").putString("control_mode", "auto")
                     .putInt("width", 300).putInt("x", 30).putInt("y", 260).putInt("opacity", 100).commit();
                 loadFields();
-                syncSettingsToRuntime("auto", "hide", 300, 30, 260, 100);
+                syncSettingsToRuntime("auto", "hide", 300, 30, 260, 100, false);
                 Toast.makeText(MainActivity.this, "已恢复默认设置", Toast.LENGTH_SHORT).show();
                 detectEnvironment();
             }
@@ -359,6 +372,15 @@ public class MainActivity extends AppCompatActivity {
     }
 
     void loadFields() {
+        loadingFields = true;
+        try {
+            loadFieldsInner();
+        } finally {
+            loadingFields = false;
+        }
+    }
+
+    void loadFieldsInner() {
         String a = prefs.getString("close_action", "hide");
         if ("destroy".equals(a)) closeGroup.check(rbDestroy.getId());
         else if ("stop_app".equals(a)) closeGroup.check(rbStop.getId());
@@ -407,12 +429,12 @@ public class MainActivity extends AppCompatActivity {
             .putInt("x", x).putInt("y", y).putInt("opacity", op).commit();
         updateSummary();
         Toast.makeText(this, "已保存，正在应用…", Toast.LENGTH_SHORT).show();
-        syncSettingsToRuntime(cm, a, w, x, y, op);
+        syncSettingsToRuntime(cm, a, w, x, y, op, false);
         detectEnvironment();
     }
 
     /** Persist settings to the daemon/provider and write /data/local/tmp/andcli/control using a privileged channel. */
-    void syncSettingsToRuntime(final String cm, final String ca, final int w, final int x, final int y, final int op) {
+    void syncSettingsToRuntime(final String cm, final String ca, final int w, final int x, final int y, final int op, final boolean fromModeSwitch) {
         new Thread(new Runnable() { @Override public void run() {
             boolean wrote = false;
             String req = "{\"cmd\":\"settings_set\",\"control_mode\":\"" + cm + "\",\"close_action\":\"" + ca
@@ -437,7 +459,8 @@ public class MainActivity extends AppCompatActivity {
             try { daemonCall("{\"cmd\":\"overlay_reload\"}", 3000); } catch (Throwable ignored) {}
             final boolean fw = wrote;
             runOnUiThread(new Runnable() { @Override public void run() {
-                if (!fw) Toast.makeText(MainActivity.this, "设置已保存，但 control 文件写入失败（请检查 Shizuku/daemon 状态）", Toast.LENGTH_LONG).show();
+                if (!fw) Toast.makeText(MainActivity.this, "模式/设置写入失败，请检查 Shizuku 或 daemon 状态", Toast.LENGTH_LONG).show();
+                else if (fromModeSwitch) Toast.makeText(MainActivity.this, "已切换：" + modeShort(cm), Toast.LENGTH_SHORT).show();
                 refreshStatus();
                 detectEnvironment(false);
             }});
@@ -608,10 +631,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     static String modeShort(String m) {
-        if ("root".equals(m)) return "Root";
-        if ("shizuku".equals(m)) return "Shizuku";
-        if ("adb".equals(m)) return "无线调试";
-        if ("shell".equals(m)) return "Shell";
+        if ("root".equals(m)) return "Root（su 启动）";
+        if ("shizuku".equals(m)) return "Shizuku（App 启动）";
+        if ("adb".equals(m)) return "无线调试（adb）";
+        if ("shell".equals(m)) return "Shell（uid 2000）";
         return "自动";
     }
 
@@ -666,7 +689,7 @@ public class MainActivity extends AppCompatActivity {
     void detectEnvironment() { detectEnvironment(false); }
 
     void detectEnvironment(final boolean showDialog) {
-        if (envSummary != null) envSummary.setText("当前状态：检测中…");
+        if (envSummary != null) envSummary.setText("当前模式：" + modeShort(selectedControlMode()) + "\n正在检测…");
         if (detectView != null) detectView.setText("环境检测中…");
         new Thread(new Runnable() {
             @Override public void run() {
@@ -684,10 +707,6 @@ public class MainActivity extends AppCompatActivity {
                     String suPath = "";
                     for (String p : new String[]{"/system/bin/su", "/system/xbin/su", "/sbin/su", "/data/adb/ksu/bin/su", "/data/adb/magisk/su"}) {
                         try { if (new File(p).exists()) { suPath = p; break; } } catch (Throwable ignored) {}
-                    }
-                    if (suPath.isEmpty()) {
-                        String w = runQuick("/system/bin/sh", "-c", "command -v su 2>/dev/null");
-                        if (!w.isEmpty()) suPath = w.split("\n")[0];
                     }
 
                     boolean shizuku = false;
@@ -727,7 +746,7 @@ public class MainActivity extends AppCompatActivity {
                             }
                         }
                     } catch (Throwable ignored) {}
-                    String port = runQuick("/system/bin/getprop", "service.adb.tcp.port");
+                    String port = "";
 
                     boolean online = false;
                     int dpid = -1, duid = -1;
@@ -803,15 +822,18 @@ public class MainActivity extends AppCompatActivity {
                     }
                     String now = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(new java.util.Date());
 
-                    card.append("模式：").append(modeShort(selected));
-                    if (!cf.isEmpty() && !cf.equals(selected)) card.append(" · 生效 ").append(cf);
+                    card.append("当前模式：").append(modeShort(selected));
+                    if (!cf.isEmpty() && !cf.equals(selected)) {
+                        card.append("\n注意：配置文件当前是 ").append(modeShort(cf)).append("，点保存或重新选择模式切换");
+                    }
                     card.append("\n");
-                    card.append("daemon：").append(online ? "✅ 在线 · uid " + duid : "❌ 未连接").append("\n");
-                    card.append("可用性：").append(online ? "✅ 可用（无需 root）" : availability).append("\n");
-                    card.append("Shizuku：").append(shizuku ? (shizukuSvc ? (shizukuGranted ? "✅ 已授权" : "⚠️ 未授权") : "⚠️ 服务未运行") : "❌ 未安装").append("\n");
+                    card.append("后台服务：").append(online ? "✅ 运行中" + (duid >= 0 ? "（uid " + duid + "）" : "") : "❌ 未运行").append("\n");
+                    card.append("可用性：").append(online ? "✅ 可以使用" : availability).append("\n");
+                    if ("shizuku".equals(selected)) {
+                        card.append("Shizuku：").append(shizuku ? (shizukuSvc ? (shizukuGranted ? "✅ 服务正常 · 已授权" : "⚠️ 服务正常 · 未授权") : "⚠️ 服务未运行") : "❌ 未安装").append("\n");
+                    }
                     card.append("WLAN：").append(wifiConnected ? "已连接" : "未连接")
-                        .append(" · 无线调试 ").append(wifi == 1 ? "开启" : "关闭")
-                        .append(" · 检测 ").append(now);
+                        .append(" · 无线调试：").append(wifi == 1 ? "已开启" : "已关闭");
                     summaryLine = card.toString();
 
                     detail.append("App uid: ").append(uid).append(" · 用户/空间: user ").append(myUser).append("\n");

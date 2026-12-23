@@ -270,6 +270,7 @@ Supports `observe find tap swipe key text launch wait screenshot ocr vdisplay ov
 
 ### Recent changes
 
+- **v0.17.9** — clearer status card wording (`当前模式`, `后台服务`, `可用性`, `WLAN`), selecting a mode radio applies/switches immediately (no need to press Save first) with an instant status refresh; detection no longer blocks on slow sandbox subprocess probes.
 - **v0.17.8** — fix switching control mode in the App: saving now pushes `settings_set` to the daemon (uid 2000) and falls back to Shizuku shell to write `/data/local/tmp/andcli/control`, so selecting Root / Shizuku / ADB / Shell actually persists and CLI uses the new mode on next start.
 - **v0.17.7** — background idle shutdown: daemon exits after 120 s idle (when no overlay/vdisplay/keepawake), OcrService exits after 120 s idle, next CLI call auto-restarts (including token-checked broadcast to the App for App-side Shizuku); OCR auto-starts service directly.
 - **v0.17.6** — Material 3 settings + setup wizard (cards, pill buttons, compact status card, concise detection dialog, 2×2 appearance fields).
@@ -543,6 +544,7 @@ CLASSPATH=$APK app_process /system/bin com.andcli.CliMain tap @e12 --display 6 -
 
 ### 近期更新
 
+- **v0.17.9** — 状态卡改成更直白的文案（当前模式 / 后台服务 / 可用性 / WLAN）；点选模式单选框即立即保存并切换，状态卡实时更新，无需先点保存；检测移除慢速沙箱子进程探测，更新更快。
 - **v0.17.8** — 修复 App 切换控制模式：保存时向 uid 2000 daemon 发送 `settings_set` 并写 `/data/local/tmp/andcli/control`，daemon 离线时回退 Shizuku shell 写入；选择 Root / Shizuku / ADB / Shell 后真正生效，下次 CLI 启动即按新模式运行。
 - **v0.17.7** — 后台服务空闲关闭：daemon 120 秒无活动自动退出（无悬浮窗/虚拟屏/keepawake 时），OcrService 120 秒空闲停止；下次 CLI 调用自动重启（含 control=shizuku 时通过 token 校验广播唤醒 App 用 Shizuku 启动）；OCR 直接自动启动服务。
 - **v0.17.6** — Material 3 设置页与配置向导（卡片、胶囊按钮、精简状态卡、检测弹窗摘要化、外观 2×2 输入框）。
