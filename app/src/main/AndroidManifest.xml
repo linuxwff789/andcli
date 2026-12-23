@@ -36,5 +36,16 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="on-device UI OCR service for local CLI automation" />
         </service>
+        <service
+            android:name=".PairingService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="wireless debugging adb pairing and daemon bootstrap" />
+        </service>
+        <receiver
+            android:name=".PairingReceiver"
+            android:exported="false" />
     </application>
 </manifest>

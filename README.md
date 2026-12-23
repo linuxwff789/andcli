@@ -238,17 +238,17 @@ andcli start --via auto|root|shizuku|adb|shell
 ```
 - App 的「免 Root 控制方式」区域带**检测环境**与**配置向导**：检测 App uid、su 路径、Shizuku 安装/rish 常见路径、无线调试开关、control 文件、daemon 状态；向导提供 Root/Shizuku/无线 ADB/shell 的分步命令并可一键复制；`andcli wizard [mode]` 输出同样向导，`andcli control` 返回 `hints/recommended`。
 
-## v0.17.0: in-app wireless-debugging wizard (no Termux needed)
+## v0.17.1: in-app wireless-debugging wizard (notification pairing, no Termux needed)
 
-App 的「配置向导」现在打开 **WizardActivity**：
+App 的「配置向导」打开 **WizardActivity**，整个配对流程在 App 和系统通知栏里完成：
 
 1. 开发者选项：显示开关状态，按钮直接打开「关于手机」/「开发者选项」
 2. 无线调试：显示 `adb_wifi_enabled` 状态，按钮直接跳到开发者选项并高亮「无线调试」（或打开 WLAN 设置）
-3. 配对码配对：填写 6 位配对码、配对端口、连接端口；可用 mDNS 自动查找端口；点「配对并连接」后调用 APK 内置的 adb（arm64，随 APK 打包在 jniLibs）执行：
-   - `adb pair 127.0.0.1:<pairPort> <code>`
-   - `adb connect 127.0.0.1:<connectPort>`
-   - 通过 `adb shell` 把 token/start.sh 写到 `/data/local/tmp/andcli` 并以 shell(uid 2000) 启动 daemon
-   - 成功后自动把 `control_mode` 设为 `adb`
+3. 通知栏输入配对码（仿 Mika，**不要在 App 里输入配对码**，否则离开系统配对弹窗后配对码会变）：
+   - 点「开始配对并打开无线调试」：请求通知权限、发布带 `RemoteInput`「输入配对码」动作的高优先级常驻通知、启动 mDNS（`_adb-tls-pairing._tcp` / `_adb-tls-connect._tcp`）自动发现端口，然后跳到开发者选项
+   - 在「无线调试」里点「使用配对码配对设备」，**保持弹窗开着**
+   - 下拉通知栏，点「输入配对码」，在通知里填入系统显示的 6 位配对码（`PairingReceiver` 接收 `RemoteInput` 结果，`PairingService` 前台服务执行配对）
+   - `adb pair` 失败（配对码错/过期）会保留通知并允许再次在通知栏输入；配对成功后自动等待 mDNS 发现连接端口，执行 `adb connect`，通过 `adb shell` 写入 token/start.sh 并以 shell(uid 2000) 启动 daemon，最后把 `control_mode` 设为 `adb`
+   - 所有 adb 调用使用 APK 内置的 arm64 adb（`jniLibs/arm64-v8a/libadb.so` 及依赖）
 
-前置条件：手机需连接 WLAN 才能开启无线调试；配对时保持系统「使用配对码配对设备」弹窗开启。
-
+前置条件：手机需连接 WLAN 才能开启无线调试；配对时保持系统「使用配对码配对设备」弹窗开启。可随时点「停止配对」清除通知并停止发现。
