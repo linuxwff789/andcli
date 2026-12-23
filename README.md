@@ -112,6 +112,14 @@ sed -i 's/"PKG"/"com.termux"/' ~/rish
 ```
 Put both files in the same directory (Termux's own `$HOME`); set Shizuku and Termux battery optimization to unrestricted if `rish` times out.
 
+### Background service idle timeout & auto-restart
+
+- `UiDaemon` exits itself after **120 s** of inactivity. Idle means: no authenticated client request, no overlay shown, no virtual display, and no held keep-awake lock. Active overlay / virtual display / `keepawake on` keeps it alive.
+- `andcli info` reports `idle_timeout_ms` and `idle_ms`. For direct debug launches, override with `--idle-timeout-ms MS` or env `ANDCLI_DAEMON_IDLE_MS` (`0` disables).
+- On the next CLI call, `andcli` auto-starts the daemon (`start()`): root / rish / adb depending on control mode. When `control=shizuku`, it first sends the token-checked broadcast `com.andcli.action.START_DAEMON` to `com.andcli`; the App starts the daemon via its own Shizuku permission. This works with **no root, no rish and no Shizuku in Termux**; the next command takes ~1–3 s and prints only its own JSON result.
+- `OcrService` is started on demand (e.g. `andcli ocr`) and stops itself after **120 s** without OCR requests; it is `START_NOT_STICKY`, so the notification disappears when idle and the next `ocr` call starts it again automatically. Opening `MainActivity` no longer starts OCR.
+- `PairingService` stops itself after pairing; virtual displays have their own `--idle-timeout`; transient waits never trigger daemon idle exit while a request is being processed.
+
 ### Verify
 
 ```sh
@@ -252,7 +260,7 @@ Supports `observe find tap swipe key text launch wait screenshot ocr vdisplay ov
 
 - **No AccessibilityService and no App overlay permission**: the daemon runs as uid 2000 (`u:r:shell:s0`), which has `UiAutomation`, input injection, and overlay capability; `com.andcli` does **not** need the system accessibility toggle or `SYSTEM_ALERT_WINDOW`.
 - App manifest permissions: `INTERNET`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS`, `ACCESS_WIFI_STATE`, `CHANGE_WIFI_MULTICAST_STATE`, `ACCESS_NETWORK_STATE`; `ShizukuProvider` + `<queries>` for `moe.shizuku.privileged.api`.
-- Daemon requires the 32-hex token from `/data/local/tmp/andcli/token`; `CommandProvider` is restricted to UID 0 / 2000 / self and validates callers.
+- Daemon requires the 32-hex token from `/data/local/tmp/andcli/token`; `CommandProvider` is restricted to UID 0 / 2000 / self and validates callers. Exported `DaemonStartReceiver` (`com.andcli.action.START_DAEMON`) only accepts the current token and only when control mode is `shizuku`; it asks the already-authorized App to start the daemon.
 - Multi-user spaces (`user 10`, 壶中界 etc.): packages are per-user; Shizuku installed only in the main space is not visible in another space. The App detection shows current `user N`.
 - Wireless debugging requires WLAN. Keep the system pairing dialog open while entering the pairing code from the notification; returning to the App changes/closes the code.
 - Main-display automation is blocked by keyguard as usual; use a virtual display for background/keyguard work.
@@ -262,6 +270,7 @@ Supports `observe find tap swipe key text launch wait screenshot ocr vdisplay ov
 
 ### Recent changes
 
+- **v0.17.7** — background idle shutdown: daemon exits after 120 s idle (when no overlay/vdisplay/keepawake), OcrService exits after 120 s idle, next CLI call auto-restarts (including token-checked broadcast to the App for App-side Shizuku); OCR auto-starts service directly.
 - **v0.17.6** — Material 3 settings + setup wizard (cards, pill buttons, compact status card, concise detection dialog, 2×2 appearance fields).
 - **v0.17.5** — real App-side Shizuku SDK integration (`ShizukuProvider`, `IShizukuService.newProcess`), App permission actually starts daemon as uid 2000; newProcess env fix; no rish needed.
 - **v0.17.4 / v0.17.3** — Shizuku package visibility fix (`<queries>`), version + rish status, multi-user note.
@@ -374,6 +383,14 @@ sed -i 's/"PKG"/"com.termux"/' ~/rish
 ~/rish -c id                        # 在 Shizuku 中授权 Termux；期望 uid=2000(shell)
 ```
 两个文件必须放在同一目录（Termux 自己的 `$HOME`）；若 `rish` 超时，把 Shizuku 和 Termux 的电池优化设为「无限制」。
+
+### 后台服务空闲关闭与自动重启
+
+- `UiDaemon` 在**连续 120 秒无活动**后自动退出。空闲判定：没有已鉴权客户端请求、没有显示悬浮小窗、没有虚拟屏、没有持有 keep-awake 锁；有悬浮窗/虚拟屏/`keepawake on` 时保持运行。
+- `andcli info` 返回 `idle_timeout_ms` 和 `idle_ms`。调试时直接启动 daemon 可用 `--idle-timeout-ms MS` 或环境变量 `ANDCLI_DAEMON_IDLE_MS` 覆盖（`0` 关闭超时）。
+- 下次调用 CLI 时，`andcli` 会自动拉起 daemon（`start()`）：按控制模式使用 root / rish / adb；当 `control=shizuku` 时，CLI 先发送带 token 校验的广播 `com.andcli.action.START_DAEMON` 给 `com.andcli`，由 App 用自身的 Shizuku 权限启动 daemon。**Termux 没有 root、没有 rish、没有 Shizuku 也能自动恢复**；首次调用约 1–3 秒，只输出该命令自己的 JSON。
+- `OcrService` 按需启动（如 `andcli ocr` 时），连续 **120 秒**无 OCR 请求自动停止；`START_NOT_STICKY`，空闲后通知消失，下次 `ocr` 自动再启动。打开 `MainActivity` 不再自动启动 OCR。
+- `PairingService` 配对完成即停止；虚拟屏另有 `--idle-timeout`；请求处理中的耗时等待不会误触发 daemon 空闲退出。
 
 ### 验证
 
@@ -515,7 +532,7 @@ CLASSPATH=$APK app_process /system/bin com.andcli.CliMain tap @e12 --display 6 -
 
 - **不需要无障碍服务，也不需要 App 悬浮窗权限**：daemon 以 `uid=2000`（`u:r:shell:s0`）运行，具备 `UiAutomation`、输入注入和悬浮窗能力；`com.andcli` App 不需要打开系统无障碍开关，也不需要 `SYSTEM_ALERT_WINDOW`。
 - App manifest 权限：`INTERNET`、`FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_SPECIAL_USE`、`POST_NOTIFICATIONS`、`ACCESS_WIFI_STATE`、`CHANGE_WIFI_MULTICAST_STATE`、`ACCESS_NETWORK_STATE`；`ShizukuProvider` + `<queries>` 查询 `moe.shizuku.privileged.api`。
-- daemon 需要 `/data/local/tmp/andcli/token` 的 32 位 hex token；`CommandProvider` 仅允许 UID 0 / 2000 / 自身并校验调用方。
+- daemon 需要 `/data/local/tmp/andcli/token` 的 32 位 hex token；`CommandProvider` 仅允许 UID 0 / 2000 / 自身并校验调用方。导出的 `DaemonStartReceiver`（`com.andcli.action.START_DAEMON`）只接受当前 token，且仅当控制模式为 `shizuku` 时生效，用于让已授权的 App 重新启动 daemon。
 - 多用户/空间（`user 10`、壶中界等）：包按用户隔离；主空间安装的 Shizuku 在另一个空间不可见。App 检测会显示当前 `user N`。
 - 无线调试需要连接 WLAN；在通知栏输入配对码时保持系统配对弹窗打开，不要返回 App。
 - 主屏自动化仍受锁屏限制；后台/锁屏场景用虚拟屏。
@@ -525,6 +542,7 @@ CLASSPATH=$APK app_process /system/bin com.andcli.CliMain tap @e12 --display 6 -
 
 ### 近期更新
 
+- **v0.17.7** — 后台服务空闲关闭：daemon 120 秒无活动自动退出（无悬浮窗/虚拟屏/keepawake 时），OcrService 120 秒空闲停止；下次 CLI 调用自动重启（含 control=shizuku 时通过 token 校验广播唤醒 App 用 Shizuku 启动）；OCR 直接自动启动服务。
 - **v0.17.6** — Material 3 设置页与配置向导（卡片、胶囊按钮、精简状态卡、检测弹窗摘要化、外观 2×2 输入框）。
 - **v0.17.5** — App 集成真实 Shizuku SDK（`ShizukuProvider`、`IShizukuService.newProcess`），App 授权后直接以 uid 2000 启动 daemon；修复 newProcess 环境继承；不需要 rish。
 - **v0.17.4 / v0.17.3** — Shizuku 包可见性修复（`<queries>`）、版本号与 rish 状态、多空间提示。

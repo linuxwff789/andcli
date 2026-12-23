@@ -83,6 +83,11 @@ public class UiDaemon {
         | AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
         | AccessibilityEvent.TYPE_WINDOWS_CHANGED;
     static volatile boolean running = true;
+    static volatile long lastActivityAt = android.os.SystemClock.uptimeMillis();
+    static volatile boolean handlingRequest = false;
+    static volatile long daemonIdleTimeoutMs = 120000L;
+    static volatile ServerSocket daemonServerSocket = null;
+    static final Object idleLock = new Object();
     static volatile String authToken = "";
     static final String TOKEN_FILE = "/data/local/tmp/andcli/token";
     static long snapshotSeq = 0;
@@ -1072,11 +1077,27 @@ public class UiDaemon {
             return err("app_disabled", pkg + " is frozen/disabled; unfreeze it first (e.g. open IceBox)");
         }
         if (displayId == 0) {
-            String out = execShell("monkey -p " + pkg + " -c android.intent.category.LAUNCHER 1 2>&1");
-            if (out.contains("No activities found") || out.contains("aborted")) {
-                return err("launch_failed", trim(out, 400));
+            // NOTE: do NOT use `monkey` here. Monkey's finally-block injects a
+            // MonkeyRotationEvent(ROTATION_0, persist=false) which calls
+            // IWindowManager.thawRotation() -> DisplayRotation.setUserRotation(FREE)
+            // -> writes Settings.System.ACCELEROMETER_ROTATION=1, silently turning
+            // the user's auto-rotate switch ON after every launch. Use am start instead.
+            String resolved = execShell("cmd package resolve-activity --brief " + pkg + " 2>&1");
+            String comp = "";
+            for (String line : resolved.split("\n")) {
+                line = line.trim();
+                if (line.contains("/") && !line.startsWith("priority") && !line.contains(" ")) comp = line;
             }
-            return "{\"ok\":true,\"cmd\":\"launch\",\"package\":" + q(pkg) + ",\"display\":0,\"output\":" + q(trim(out, 300)) + "}";
+            if (comp.isEmpty()) {
+                String inst = execShell("pm list packages 2>/dev/null | grep -x 'package:" + pkg + "'");
+                if (inst.trim().isEmpty()) return err("not_installed", pkg + " is not installed");
+                return err("launch_failed", pkg + " has no launcher activity");
+            }
+            String out = execShell("am start -n " + comp + " 2>&1");
+            boolean ok = out.contains("Starting:") || out.contains("Status: ok")
+                    || out.contains("Warning: Activity not started");
+            if (!ok) return err("launch_failed", trim(out, 400));
+            return "{\"ok\":true,\"cmd\":\"launch\",\"package\":" + q(pkg) + ",\"display\":0,\"component\":" + q(comp) + ",\"output\":" + q(trim(out, 300)) + "}";
         }
         if (!vdisplays.containsKey(displayId)) return err("not_found", "no such virtual display: " + displayId);
         if (!beforeDisplayUse(displayId)) return err("display_not_interactive", "display " + displayId + " is not interactive");
@@ -1695,7 +1716,7 @@ public class UiDaemon {
         String resp = callOcrServer(jpeg);
         if (resp == null) {
             // start the OCR companion app (foreground service starts from MainActivity)
-            execShell("am start -n com.andcli/.MainActivity >/dev/null 2>&1");
+            execShell("am start-foreground-service -n com.andcli/.OcrService >/dev/null 2>&1");
             for (int i = 0; i < 20 && resp == null; i++) {
                 sleep(250);
                 resp = callOcrServer(jpeg);
@@ -1845,7 +1866,9 @@ public class UiDaemon {
                     + ",\"screen\":{\"width\":" + screenW + ",\"height\":" + screenH + "}"
                     + ",\"snapshot\":" + snapshotSeq + ",\"refs\":" + refs.size()
                     + ",\"event_count\":" + eventCount + ",\"last_event_age_ms\":" + (lastEventAt == 0 ? -1 : now - lastEventAt)
-                    + ",\"vdisplays\":" + vdisplays.size() + "}";
+                    + ",\"vdisplays\":" + vdisplays.size()
+                    + ",\"idle_timeout_ms\":" + daemonIdleTimeoutMs
+                    + ",\"idle_ms\":" + (now - lastActivityAt) + "}";
             }
             if ("observe".equals(cmd)) {
                 int max = intOf(req.get("max"), 250);
@@ -2362,6 +2385,20 @@ public class UiDaemon {
                 try { System.err.println("andcli crash in thread " + t.getName() + ": " + e); e.printStackTrace(System.err); } catch (Throwable ignored) {}
             }
         });
+        long idleMs = 120000L;
+        String envIdle = System.getenv("ANDCLI_DAEMON_IDLE_MS");
+        if (envIdle != null && !envIdle.isEmpty()) {
+            try { idleMs = Long.parseLong(envIdle.trim()); } catch (Throwable ignored) {}
+        }
+        if (args != null) {
+            for (int i = 0; i < args.length; i++) {
+                if (("--idle-timeout-ms".equals(args[i]) || "--idle-timeout".equals(args[i])) && i + 1 < args.length) {
+                    try { idleMs = Long.parseLong(args[i + 1]); } catch (Throwable ignored) {}
+                }
+            }
+        }
+        daemonIdleTimeoutMs = Math.max(0L, idleMs);
+        lastActivityAt = android.os.SystemClock.uptimeMillis();
         setupAutomation();
         initAuthToken();
         Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
@@ -2370,13 +2407,44 @@ public class UiDaemon {
                 try { removeOverlayInternal(); } catch (Throwable ignored) {}
             }
         }));
-        ServerSocket ss = new ServerSocket(PORT, 16, InetAddress.getByName("127.0.0.1"));
+        final ServerSocket ss = new ServerSocket(PORT, 16, InetAddress.getByName("127.0.0.1"));
         ss.setReuseAddress(true);
-        System.out.println("andcli daemon listening on 127.0.0.1:" + PORT);
+        daemonServerSocket = ss;
+        System.out.println("andcli daemon listening on 127.0.0.1:" + PORT + " (idle_timeout_ms=" + daemonIdleTimeoutMs + ")");
         System.out.flush();
+        // Idle monitor: exit when no client request, overlay, virtual display or keep-awake is active.
+        Thread idleThread = new Thread(new Runnable() {
+            @Override public void run() {
+                while (running) {
+                    try { Thread.sleep(1000); } catch (Throwable ignored) {}
+                    if (!running) break;
+                    boolean exit = false;
+                    synchronized (idleLock) {
+                        if (daemonIdleTimeoutMs <= 0 || handlingRequest) continue;
+                        long now = android.os.SystemClock.uptimeMillis();
+                        boolean active = overlayShown || !vdisplays.isEmpty()
+                            || (keepLock != null && keepLock.isHeld());
+                        if (!active && now - lastActivityAt >= daemonIdleTimeoutMs) exit = true;
+                    }
+                    if (exit) {
+                        running = false;
+                        System.out.println("andcli daemon idle timeout (" + daemonIdleTimeoutMs + "ms), exiting");
+                        System.out.flush();
+                        try { ss.close(); } catch (Throwable ignored) {}
+                        try { Thread.sleep(80); } catch (Throwable ignored) {}
+                        System.exit(0);
+                        break;
+                    }
+                }
+            }
+        }, "andcli-idle-monitor");
+        idleThread.setDaemon(true);
+        idleThread.start();
         while (running) {
             final Socket s;
             try { s = ss.accept(); } catch (Throwable t) { if (!running) break; continue; }
+            synchronized (idleLock) { handlingRequest = true; }
+            boolean authorized = false;
             try {
                 s.setTcpNoDelay(true);
                 BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
@@ -2389,6 +2457,7 @@ public class UiDaemon {
                     if (!authToken.isEmpty() && (tok == null || !tok.equals(authToken))) {
                         resp = err("unauthorized", "missing or invalid token (read /data/local/tmp/andcli/token)");
                     } else {
+                        authorized = true;
                         resp = handle(req);
                     }
                     out.println(resp);
@@ -2397,6 +2466,10 @@ public class UiDaemon {
             } catch (Throwable t) {
                 // ignore client error
             } finally {
+                synchronized (idleLock) {
+                    handlingRequest = false;
+                    if (authorized) lastActivityAt = android.os.SystemClock.uptimeMillis();
+                }
                 try { s.close(); } catch (Throwable ignored) {}
             }
         }

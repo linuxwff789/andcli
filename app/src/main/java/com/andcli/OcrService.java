@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.os.IBinder;
+import android.os.SystemClock;
 
 import com.google.mlkit.vision.common.InputImage;
 import com.google.mlkit.vision.text.Text;
@@ -31,6 +32,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class OcrService extends Service {
     static final int PORT = 17892;
@@ -40,6 +43,10 @@ public class OcrService extends Service {
     private TextRecognizer chinese;
     private TextRecognizer latin;
     private ExecutorService pool;
+    private ScheduledExecutorService idleExec;
+    private final AtomicInteger active = new AtomicInteger(0);
+    private volatile long lastUsedAt = SystemClock.elapsedRealtime();
+    private volatile long idleTimeoutMs = 120000L;
 
     static class Line {
         String text;
@@ -68,6 +75,16 @@ public class OcrService extends Service {
         chinese = TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());
         latin = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
         pool = Executors.newFixedThreadPool(2);
+        idleExec = Executors.newSingleThreadScheduledExecutor();
+        idleExec.scheduleAtFixedRate(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (running && active.get() == 0 && SystemClock.elapsedRealtime() - lastUsedAt > idleTimeoutMs) {
+                        stopSelf();
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }, 1, 1, TimeUnit.SECONDS);
         thread = new Thread(new Runnable() {
             @Override public void run() { serve(); }
         }, "andcli-ocr-server");
@@ -76,7 +93,13 @@ public class OcrService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        return START_STICKY;
+        lastUsedAt = SystemClock.elapsedRealtime();
+        if (intent != null) {
+            long v = intent.getLongExtra("idle_ms", 0L);
+            if (v <= 0) v = intent.getIntExtra("idle_ms", 0);
+            if (v > 0) idleTimeoutMs = v;
+        }
+        return START_NOT_STICKY;
     }
 
     @Override
@@ -89,6 +112,7 @@ public class OcrService extends Service {
         try { if (chinese != null) chinese.close(); } catch (Throwable ignored) {}
         try { if (latin != null) latin.close(); } catch (Throwable ignored) {}
         try { if (pool != null) pool.shutdownNow(); } catch (Throwable ignored) {}
+        try { if (idleExec != null) idleExec.shutdownNow(); } catch (Throwable ignored) {}
         super.onDestroy();
     }
 
@@ -126,6 +150,8 @@ public class OcrService extends Service {
         }
         byte[] data = new byte[len];
         in.readFully(data);
+        active.incrementAndGet();
+        lastUsedAt = SystemClock.elapsedRealtime();
         long t0 = System.currentTimeMillis();
         Bitmap bmp = BitmapFactory.decodeByteArray(data, 0, len);
         if (bmp == null) {
@@ -137,6 +163,8 @@ public class OcrService extends Service {
             json = recognize(bmp, t0);
         } finally {
             try { bmp.recycle(); } catch (Throwable ignored) {}
+            active.decrementAndGet();
+            lastUsedAt = SystemClock.elapsedRealtime();
         }
         OutputStream out = s.getOutputStream();
         out.write(json.getBytes(StandardCharsets.UTF_8));

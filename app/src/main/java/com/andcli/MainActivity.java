@@ -90,8 +90,6 @@ public class MainActivity extends AppCompatActivity {
         try { Shizuku.addRequestPermissionResultListener(shizukuPermListener); } catch (Throwable ignored) {}
         buildUi();
         loadFields();
-        Intent i = new Intent(this, OcrService.class);
-        if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
         refreshStatus();
         detectEnvironment();
     }
