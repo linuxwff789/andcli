@@ -208,6 +208,16 @@ andcli vdisplay destroy 6
 - Main display stays usable while the app runs in the background on a virtual display.
 - If the main screen is off, `keepawake on`/`auto` holds a `PARTIAL_WAKE_LOCK` (`andcli:keep`) and pulses per-display `userActivity`; input guards check display interactivity.
 
+### Virtual-display manager in the App
+
+Settings → **虚拟屏管理** lists every active virtual display and the one currently in use:
+
+- Summary line: `当前使用：虚拟屏 #N · W×H · DPIdpi · 小窗显示中 / 未显示`
+- One compact row per display (`#N · W×H · DPIdpi`, plus `小窗显示中` / `暂无画面`): tap the row to select it as current, or use the row buttons **小窗** (show overlay on that display) and **销毁** (destroy it)
+- **新建虚拟屏** creates 1080×2400 @356dpi and selects it; **刷新列表** re-reads daemon state
+- The selected display is persisted in App prefs (`selected_display`); `打开小窗` / `销毁虚拟屏` in 悬浮窗控制 use the selected display; when an overlay is shown, its display becomes the current one
+- Destroying the display that owns the overlay automatically hides the overlay
+
 ### Floating preview overlay
 
 The App Settings configure overlay defaults and close behavior:
@@ -270,6 +280,7 @@ Supports `observe find tap swipe key text launch wait screenshot ocr vdisplay ov
 
 ### Recent changes
 
+- **v0.17.10** — App 虚拟屏管理 card (list active displays, current-used summary, per-display 小窗/销毁, new/refresh, selected display reused by overlay controls; destroying overlay display hides overlay).
 - **v0.17.9** — clearer status card wording (`当前模式`, `后台服务`, `可用性`, `WLAN`), selecting a mode radio applies/switches immediately (no need to press Save first) with an instant status refresh; detection no longer blocks on slow sandbox subprocess probes.
 - **v0.17.8** — fix switching control mode in the App: saving now pushes `settings_set` to the daemon (uid 2000) and falls back to Shizuku shell to write `/data/local/tmp/andcli/control`, so selecting Root / Shizuku / ADB / Shell actually persists and CLI uses the new mode on next start.
 - **v0.17.7** — background idle shutdown: daemon exits after 120 s idle (when no overlay/vdisplay/keepawake), OcrService exits after 120 s idle, next CLI call auto-restarts (including token-checked broadcast to the App for App-side Shizuku); OCR auto-starts service directly.
@@ -482,6 +493,16 @@ andcli vdisplay destroy 6
 - 虚拟屏在后台运行时主屏仍可正常使用。
 - 主屏熄屏时用 `keepawake on/auto` 持有 `PARTIAL_WAKE_LOCK`（`andcli:keep`）并给虚拟屏发 `userActivity`；输入前有可交互检查。
 
+### App 虚拟屏管理
+
+设置页 → **虚拟屏管理** 列出当前所有虚拟屏和正在使用的那一个：
+
+- 摘要行：`当前使用：虚拟屏 #N · W×H · DPIdpi · 小窗显示中 / 未显示`
+- 每个虚拟屏一行（`#N · W×H · DPIdpi`，附 `小窗显示中` / `暂无画面`）：点击该行设为当前使用；行内按钮 **小窗**（在该虚拟屏上打开悬浮小窗）与 **销毁**
+- **新建虚拟屏**：创建 1080×2400 @356dpi 并自动选中；**刷新列表**：重新读取 daemon 状态
+- 选中的虚拟屏保存在 App prefs 的 `selected_display`；「悬浮窗控制」里的打开/销毁默认作用于选中虚拟屏；当小窗显示时，其所在虚拟屏自动成为当前使用
+- 销毁正在显示小窗的虚拟屏时自动关闭小窗
+
 ### 悬浮小窗
 
 App 设置页可配置小窗默认参数和关闭动作：
@@ -544,6 +565,7 @@ CLASSPATH=$APK app_process /system/bin com.andcli.CliMain tap @e12 --display 6 -
 
 ### 近期更新
 
+- **v0.17.10** — App 新增「虚拟屏管理」卡片：列出所有虚拟屏并显示当前使用/小窗状态，支持选中、行内打开小窗/销毁、新建虚拟屏和刷新；悬浮窗控制使用选中虚拟屏；销毁带小窗的虚拟屏自动关闭小窗。
 - **v0.17.9** — 状态卡改成更直白的文案（当前模式 / 后台服务 / 可用性 / WLAN）；点选模式单选框即立即保存并切换，状态卡实时更新，无需先点保存；检测移除慢速沙箱子进程探测，更新更快。
 - **v0.17.8** — 修复 App 切换控制模式：保存时向 uid 2000 daemon 发送 `settings_set` 并写 `/data/local/tmp/andcli/control`，daemon 离线时回退 Shizuku shell 写入；选择 Root / Shizuku / ADB / Shell 后真正生效，下次 CLI 启动即按新模式运行。
 - **v0.17.7** — 后台服务空闲关闭：daemon 120 秒无活动自动退出（无悬浮窗/虚拟屏/keepawake 时），OcrService 120 秒空闲停止；下次 CLI 调用自动重启（含 control=shizuku 时通过 token 校验广播唤醒 App 用 Shizuku 启动）；OCR 直接自动启动服务。

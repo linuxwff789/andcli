@@ -58,6 +58,8 @@ public class MainActivity extends AppCompatActivity {
     TextView statusView;
     TextView detectView;
     TextView envSummary;
+    TextView tvVdSummary;
+    LinearLayout vdListBox;
     boolean loadingFields = false;
 
     final Shizuku.OnRequestPermissionResultListener shizukuPermListener = new Shizuku.OnRequestPermissionResultListener() {
@@ -186,6 +188,31 @@ public class MainActivity extends AppCompatActivity {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         bShizuku.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { onShizukuStart(); }
+        });
+
+        // 虚拟屏管理
+        LinearLayout vc = card(root, "虚拟屏管理");
+        tvVdSummary = tv("虚拟屏：检测中…", 13);
+        tvVdSummary.setTextColor(0xFF1A1C1E);
+        tvVdSummary.setLineSpacing(dp(3), 1f);
+        tvVdSummary.setPadding(0, dp(6), 0, dp(6));
+        vc.addView(tvVdSummary);
+        vdListBox = new LinearLayout(this);
+        vdListBox.setOrientation(LinearLayout.VERTICAL);
+        vc.addView(vdListBox);
+        LinearLayout vdRow = new LinearLayout(this);
+        vdRow.setOrientation(LinearLayout.HORIZONTAL);
+        vdRow.setPadding(0, dp(6), 0, 0);
+        Button bVdNew = materialBtn("新建虚拟屏", true);
+        Button bVdRefresh = materialBtn("刷新列表", false);
+        addWeighted(vdRow, bVdNew);
+        addWeighted(vdRow, bVdRefresh);
+        vc.addView(vdRow);
+        bVdNew.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { createVirtualDisplay(); }
+        });
+        bVdRefresh.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { refreshStatus(); }
         });
 
         // 小窗设置
@@ -517,12 +544,18 @@ public class MainActivity extends AppCompatActivity {
         new Thread(new Runnable() {
             @Override public void run() {
                 String text;
+                boolean online = false, ovShown = false;
+                int ovDisplay = -1;
+                JSONArray arr = null;
                 try {
                     String ov = daemonCall("{\"cmd\":\"overlay_status\"}", 2500);
                     String vd = daemonCall("{\"cmd\":\"vdisplay_list\"}", 2500);
                     JSONObject o = new JSONObject(ov);
                     if (!o.optBoolean("ok", false)) throw new Exception("offline");
-                    JSONArray arr = new JSONObject(vd).optJSONArray("displays");
+                    online = true;
+                    ovShown = o.optBoolean("shown", false);
+                    ovDisplay = o.optInt("display", -1);
+                    arr = new JSONObject(vd).optJSONArray("displays");
                     StringBuilder ids = new StringBuilder();
                     if (arr != null) {
                         for (int i = 0; i < arr.length(); i++) {
@@ -531,19 +564,178 @@ public class MainActivity extends AppCompatActivity {
                             ids.append(id);
                         }
                     }
-                    String ovText = o.optBoolean("shown", false)
-                        ? "显示中 · display " + o.optInt("display", -1) + " · " + o.optInt("opacity", 100) + "%"
+                    String ovText = ovShown
+                        ? "显示中 · 虚拟屏 #" + ovDisplay + " · " + o.optInt("opacity", 100) + "%"
                         : "未显示";
                     text = "daemon 在线 · 小窗 " + ovText + " · 虚拟屏 " + (ids.length() == 0 ? "无" : ids.toString());
                 } catch (Throwable t) {
                     text = "daemon 未连接 · 先在 App 启动或检查控制方式";
                 }
                 final String ft = text;
+                final boolean fonline = online;
+                final boolean fovShown = ovShown;
+                final int fovDisplay = ovDisplay;
+                final JSONArray farr = arr;
                 runOnUiThread(new Runnable() {
-                    @Override public void run() { statusView.setText(ft); }
+                    @Override public void run() {
+                        if (statusView != null) statusView.setText(ft);
+                        renderVDisplays(farr, fonline, fovShown, fovDisplay);
+                    }
                 });
             }
         }).start();
+    }
+
+    void renderVDisplays(JSONArray arr, boolean online, boolean ovShown, int ovDisplay) {
+        if (vdListBox == null || tvVdSummary == null) return;
+        vdListBox.removeAllViews();
+        if (!online) {
+            tvVdSummary.setText("虚拟屏管理\ndaemon 未连接");
+            return;
+        }
+        int len = arr == null ? 0 : arr.length();
+        if (len == 0) {
+            tvVdSummary.setText("当前没有虚拟屏\n点「新建虚拟屏」，或在 Termux 运行 andcli vdisplay create");
+            return;
+        }
+        int sel = prefs.getInt("selected_display", -1);
+        boolean found = false;
+        for (int i = 0; i < len; i++) {
+            JSONObject d = arr.optJSONObject(i);
+            if (d != null && d.optInt("display", -1) == sel) found = true;
+        }
+        if (ovShown && ovDisplay >= 0) {
+            sel = ovDisplay;
+            prefs.edit().putInt("selected_display", sel).apply();
+        } else if (!found) {
+            JSONObject last = arr.optJSONObject(len - 1);
+            sel = last == null ? -1 : last.optInt("display", -1);
+            if (sel >= 0) prefs.edit().putInt("selected_display", sel).apply();
+        }
+        int sw = 0, sh = 0, sdpi = 0;
+        for (int i = 0; i < len; i++) {
+            JSONObject d = arr.optJSONObject(i);
+            if (d != null && d.optInt("display", -1) == sel) {
+                sw = d.optInt("width", 0); sh = d.optInt("height", 0); sdpi = d.optInt("dpi", 0);
+            }
+        }
+        String sum = "当前使用：虚拟屏 #" + sel + " · " + sw + "×" + sh + " · " + sdpi + "dpi";
+        if (ovShown && ovDisplay == sel) sum += " · 小窗显示中";
+        else if (ovShown && ovDisplay >= 0) sum += " · 小窗在 #" + ovDisplay;
+        tvVdSummary.setText(sum);
+        for (int i = 0; i < len; i++) {
+            final JSONObject d = arr.optJSONObject(i);
+            if (d == null) continue;
+            final int id = d.optInt("display", -1);
+            int w = d.optInt("width", 0), h = d.optInt("height", 0), dpi = d.optInt("dpi", 0);
+            int frames = d.optInt("frames", 0);
+            long idle = d.optLong("idle_ms", -1);
+            boolean selected = id == sel;
+            String label = (selected ? "● " : "") + "#" + id + " · " + w + "×" + h + " · " + dpi + "dpi";
+            if (ovShown && ovDisplay == id) label += " · 小窗显示中";
+            else if (frames <= 0) label += " · 暂无画面";
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(4), 0, dp(4));
+            TextView lv = tv(label, 12);
+            lv.setTextColor(selected ? 0xFF0B57D0 : 0xFF1A1C1E);
+            if (selected) lv.setTypeface(Typeface.DEFAULT_BOLD);
+            lv.setClickable(true);
+            lv.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { selectDisplay(id); }
+            });
+            LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            row.addView(lv, llp);
+            MaterialButton bShow = smallBtn("小窗");
+            MaterialButton bDel = smallBtn("销毁");
+            bShow.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { showOverlayForDisplay(id); }
+            });
+            bDel.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { destroyDisplay(id); }
+            });
+            row.addView(bShow);
+            row.addView(bDel);
+            vdListBox.addView(row);
+        }
+    }
+
+    MaterialButton smallBtn(String text) {
+        MaterialButton b = new MaterialButton(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        b.setMinHeight(dp(30));
+        b.setMinimumHeight(dp(30));
+        b.setMinWidth(0);
+        b.setInsetTop(0);
+        b.setInsetBottom(0);
+        b.setCornerRadius(dp(15));
+        b.setBackgroundTintList(ColorStateList.valueOf(Color.TRANSPARENT));
+        b.setTextColor(0xFF0B57D0);
+        b.setStrokeColor(ColorStateList.valueOf(0xFF0B57D0));
+        b.setStrokeWidth(dp(1));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(4), 0, 0, 0);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    void selectDisplay(int id) {
+        prefs.edit().putInt("selected_display", id).apply();
+        refreshStatus();
+    }
+
+    void createVirtualDisplay() {
+        new Thread(new Runnable() { @Override public void run() {
+            boolean ok = false; int id = -1; String err = "";
+            try {
+                JSONObject r = new JSONObject(daemonCall("{\"cmd\":\"vdisplay_create\",\"width\":1080,\"height\":2400,\"dpi\":356}", 6000));
+                ok = r.optBoolean("ok", false);
+                id = r.optInt("display", -1);
+                err = r.optString("error", "");
+            } catch (Throwable t) { err = String.valueOf(t); }
+            final boolean fok = ok; final int fid = id; final String ferr = err;
+            if (fok && fid >= 0) prefs.edit().putInt("selected_display", fid).apply();
+            runOnUiThread(new Runnable() { @Override public void run() {
+                Toast.makeText(MainActivity.this, fok ? "已新建虚拟屏 #" + fid : "新建虚拟屏失败: " + ferr, Toast.LENGTH_SHORT).show();
+            }});
+            refreshStatus();
+        }}).start();
+    }
+
+    void showOverlayForDisplay(final int id) {
+        prefs.edit().putInt("selected_display", id).apply();
+        new Thread(new Runnable() { @Override public void run() {
+            String msg = null;
+            try {
+                JSONObject r = new JSONObject(daemonCall("{\"cmd\":\"overlay_show\",\"display\":" + id + "}", 8000));
+                if (!r.optBoolean("ok", false)) msg = "打开小窗失败: " + r.optString("error", "未知错误");
+            } catch (Throwable t) { msg = "daemon 未连接或操作失败"; }
+            final String fm = msg;
+            runOnUiThread(new Runnable() { @Override public void run() {
+                if (fm != null) Toast.makeText(MainActivity.this, fm, Toast.LENGTH_SHORT).show();
+            }});
+            refreshStatus();
+        }}).start();
+    }
+
+    void destroyDisplay(final int id) {
+        new Thread(new Runnable() { @Override public void run() {
+            String msg = null;
+            try {
+                JSONObject r = new JSONObject(daemonCall("{\"cmd\":\"vdisplay_destroy\",\"display\":" + id + "}", 4000));
+                if (!r.optBoolean("ok", false)) msg = "销毁失败: " + r.optString("error", "未知错误");
+            } catch (Throwable t) { msg = "daemon 未连接或操作失败"; }
+            if (msg == null && prefs.getInt("selected_display", -1) == id) prefs.edit().remove("selected_display").apply();
+            final String fm = msg;
+            runOnUiThread(new Runnable() { @Override public void run() {
+                if (fm != null) Toast.makeText(MainActivity.this, fm, Toast.LENGTH_SHORT).show();
+            }});
+            refreshStatus();
+        }}).start();
     }
 
     void controlDaemon(final String action) {
@@ -555,9 +747,15 @@ public class MainActivity extends AppCompatActivity {
                         JSONObject vd = new JSONObject(daemonCall("{\"cmd\":\"vdisplay_list\"}", 3000));
                         JSONArray arr = vd.optJSONArray("displays");
                         if (arr == null || arr.length() == 0) {
-                            msg = "没有虚拟屏，请先在 Termux 运行 andcli vdisplay create";
+                            msg = "没有虚拟屏，请先新建虚拟屏或在 Termux 运行 andcli vdisplay create";
                         } else {
-                            int id = arr.getJSONObject(arr.length() - 1).optInt("display", -1);
+                            int id = prefs.getInt("selected_display", -1);
+                            boolean found = false;
+                            if (arr != null) for (int i = 0; i < arr.length(); i++) {
+                                if (arr.getJSONObject(i).optInt("display", -1) == id) { found = true; break; }
+                            }
+                            if (!found) id = arr.getJSONObject(arr.length() - 1).optInt("display", -1);
+                            prefs.edit().putInt("selected_display", id).apply();
                             JSONObject r = new JSONObject(daemonCall("{\"cmd\":\"overlay_show\",\"display\":" + id + "}", 8000));
                             if (!r.optBoolean("ok", false)) msg = "打开小窗失败: " + r.optString("error", "未知错误");
                         }
@@ -568,7 +766,12 @@ public class MainActivity extends AppCompatActivity {
                         JSONArray arr = vd.optJSONArray("displays");
                         if (arr == null || arr.length() == 0) msg = "当前没有虚拟屏";
                         else {
-                            int id = arr.getJSONObject(arr.length() - 1).optInt("display", -1);
+                            int id = prefs.getInt("selected_display", -1);
+                            boolean found = false;
+                            if (arr != null) for (int i = 0; i < arr.length(); i++) {
+                                if (arr.getJSONObject(i).optInt("display", -1) == id) { found = true; break; }
+                            }
+                            if (!found) id = arr.getJSONObject(arr.length() - 1).optInt("display", -1);
                             daemonCall("{\"cmd\":\"vdisplay_destroy\",\"display\":" + id + "}", 4000);
                         }
                     }

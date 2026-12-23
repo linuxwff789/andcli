@@ -1030,6 +1030,7 @@ public class UiDaemon {
         VDisplay v = vdisplays.remove(id);
         if (v == null) return err("not_found", "no such virtual display: " + id);
         displayPkg.remove(id);
+        if (overlayShown && overlayDisplay == id) hideOverlayQuiet();
         stopDisplayAwake(id);
         updateKeepLock();
         try { if (v.reader != null) v.reader.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
