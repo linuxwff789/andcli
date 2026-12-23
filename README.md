@@ -218,4 +218,5 @@ All commands print a single JSON object; exit code 1 when `ok=false`.
 - `observe --depth N --filter TEXT`; daemon launch returns `app_disabled` for frozen packages
 - Daemon requires token in `/data/local/tmp/andcli/token`; provider is restricted to shell/root/self
 - Window shutdown hook cleans up overlays/virtual displays on normal daemon exit
+- `andcli do '<json array>'` / `--file` runs a batch of daemon requests; `ANDCLI_NO_SU=1` (or running as uid 2000) skips `su` for shell/adb launches
 

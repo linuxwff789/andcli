@@ -23,8 +23,12 @@ DEX = find_dex()
 SHOT = TMP + "/shot.png"
 
 
-def su(cmd, timeout=30):
-    return subprocess.run(["su", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+NO_SU = os.environ.get("ANDCLI_NO_SU") == "1" or os.geteuid() in (0, 2000)
+
+
+def su(cmd, timeout=30, input_text=None):
+    argv = ["/system/bin/sh", "-c", cmd] if NO_SU else ["su", "-c", cmd]
+    return subprocess.run(argv, input=input_text, capture_output=True, text=True, timeout=timeout)
 
 
 def get_token(force=False):
@@ -137,7 +141,8 @@ export CLASSPATH=%s
 nohup /system/bin/app_process /system/bin com.andcli.UiDaemon >> %s/daemon.log 2>&1 &
 echo $! > %s/daemon.pid
 """ % (TMP, classpath, TMP, TMP)
-    subprocess.run(["su", "-c", "cat > %s/start.sh" % TMP], input=script, text=True, check=True)
+    if su("cat > %s/start.sh" % TMP, input_text=script).returncode != 0:
+        sys.exit("cannot write start.sh")
     su("chmod 755 %s/start.sh" % TMP)
 
 
@@ -147,7 +152,10 @@ def start():
         return
     ensure_token_file()
     deploy()
-    su('su 2000 -c "sh %s/start.sh"' % TMP)
+    if os.geteuid() == 2000:
+        subprocess.run(["/system/bin/sh", TMP + "/start.sh"], capture_output=True, text=True)
+    else:
+        su('su 2000 -c "sh %s/start.sh"' % TMP)
     for _ in range(100):
         time.sleep(0.1)
         if ping():
@@ -228,6 +236,7 @@ def main():
   overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
   overlay hide | overlay status
   settings [set close_action=hide|destroy|stop_app width=300 x=30 y=260 opacity=100]
+  do '<json array>' [--file PATH] [--continue]
   keepawake on | off | auto | status
   ocr [--display N] [--lang chi_sim+eng] [--psm 6] [--min-conf 30] [--text-only]
   stats
@@ -272,6 +281,38 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
             out(call({"cmd": "vdisplay_list"}), pretty)
         else:
             out({"ok": False, "error": "unknown vdisplay subcommand: " + sub})
+        return
+
+    if cmd in ("do", "batch"):
+        raw = ""
+        if "file" in opts:
+            try:
+                raw = open(opts["file"]).read()
+            except Exception as e:
+                out({"ok": False, "error": str(e)})
+        elif pos:
+            raw = pos[0]
+        try:
+            arr = json.loads(raw)
+        except Exception as e:
+            out({"ok": False, "error": "bad json: " + str(e)})
+        if isinstance(arr, dict):
+            arr = [arr]
+        if not isinstance(arr, list):
+            out({"ok": False, "error": "do expects a JSON array of request objects"})
+        results = []
+        ok = True
+        for item in arr:
+            if not isinstance(item, dict):
+                results.append({"ok": False, "error": "not an object"})
+                ok = False
+                break
+            res = call(item)
+            results.append(res)
+            if not res.get("ok", False) and not opts.get("continue"):
+                ok = False
+                break
+        out({"ok": ok, "cmd": "do", "count": len(results), "results": results}, pretty)
         return
 
     if cmd == "settings":
