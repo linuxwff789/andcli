@@ -347,7 +347,7 @@ def main():
   overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
   overlay hide | overlay status
   settings [set close_action=hide|destroy|stop_app control_mode=auto|root|shizuku|adb|shell width=300 x=30 y=260 opacity=100]
-  control | start [--via auto|root|shizuku|adb|shell]
+  control | start [--via auto|root|shizuku|adb|shell] | wizard [auto|root|shizuku|adb|shell]
   do '<json array>' [--file PATH] [--continue]
   keepawake on | off | auto | status
   ocr [--display N] [--lang chi_sim+eng] [--psm 6] [--min-conf 30] [--text-only]
@@ -370,14 +370,59 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
         return
 
     if cmd == "control":
+        su_ok = bool(su_usable())
+        rish = rish_cmd() or ""
+        adb = adb_cmd() or ""
+        uid = os.geteuid()
+        hints = []
+        if not su_ok:
+            hints.append("root: 未找到可用 su；需 KernelSU/Magisk 并授权 Termux")
+        if not rish:
+            hints.append("shizuku: 未找到 rish；安装并启动 Shizuku 后把 rish 放到 ~/rish 或 PATH，验证 ~/rish -c id")
+        if not adb:
+            hints.append("adb: 未找到 adb；在 Termux 执行 pkg install android-tools 并 adb pair/connect 无线调试")
+        if uid != 2000:
+            hints.append("shell: 当前 uid=%d 不是 2000；需在 adb shell / rish 内运行" % uid)
+        recommended = "root" if su_ok else ("shizuku" if rish else ("adb" if adb else ("shell" if uid == 2000 else "none")))
         try:
             mode = resolve_mode()
             info = {"ok": True, "cmd": "control", "configured": read_control_mode(), "resolved": mode,
-                    "su": bool(su_usable()), "rish": rish_cmd() or "", "adb": adb_cmd() or "", "uid": os.geteuid()}
+                    "recommended": recommended, "su": su_ok, "rish": rish, "adb": adb, "uid": uid,
+                    "hints": hints, "ts": int(time.time())}
         except Exception as e:
             info = {"ok": False, "cmd": "control", "configured": read_control_mode(), "error": str(e),
-                    "su": bool(su_usable()), "rish": rish_cmd() or "", "adb": adb_cmd() or "", "uid": os.geteuid()}
+                    "recommended": recommended, "su": su_ok, "rish": rish, "adb": adb, "uid": uid,
+                    "hints": hints, "ts": int(time.time())}
+        try:
+            payload = json.dumps(info, ensure_ascii=False)
+            wrote = False
+            try:
+                with open(TMP + "/control_status.json", "w") as f:
+                    f.write(payload)
+                try:
+                    os.chmod(TMP + "/control_status.json", 0o644)
+                except Exception:
+                    pass
+                wrote = True
+            except Exception:
+                pass
+            if not wrote:
+                write_remote_text(TMP + "/control_status.json", payload, 0o644)
+        except Exception:
+            pass
         out(info, pretty)
+        return
+
+    if cmd == "wizard":
+        m = pos[0] if pos else (read_control_mode() or "auto")
+        guides = {
+            "auto": "auto mode order: root -> current shell(uid 2000) -> Shizuku(rish) -> wireless ADB(adb)\n1) andcli control\n2) pick a recommended mode and open wizard: andcli wizard root|shizuku|adb|shell\n3) switch: andcli stop; andcli start --via <mode>",
+            "root": "Root mode:\n1) KernelSU/Magisk grant root to Termux\n2) andcli settings set control_mode=root\n3) andcli control  (resolved: root)\n4) andcli stop; andcli start --via root",
+            "shizuku": "Shizuku mode (no root):\n1) install and start Shizuku (wireless debugging pairing)\n2) export rish to ~/rish; chmod +x ~/rish\n3) ~/rish -c id   # expect uid=2000(shell)\n4) andcli settings set control_mode=shizuku\n5) andcli stop; andcli start --via shizuku\n6) andcli control  (resolved: shizuku)",
+            "adb": "Wireless ADB mode (no root):\n1) enable Developer options -> Wireless debugging (same Wi-Fi)\n2) Termux: pkg install android-tools\n3) adb pair IP:PAIR_PORT (code); adb connect IP:DEBUG_PORT; adb devices\n4) andcli settings set control_mode=adb\n5) andcli stop; andcli start --via adb\n6) andcli control  (resolved: adb)",
+            "shell": "Shell mode:\n1) run inside adb shell or ~/rish (uid 2000)\n2) ANDCLI_NO_SU=1 andcli start --via shell\n3) andcli control  (uid=2000, resolved: shell)",
+        }
+        print(guides.get(m, guides["auto"]))
         return
 
     if not ping():

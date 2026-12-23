@@ -236,4 +236,4 @@ App 保存设置时会写 `/data/local/tmp/andcli/control`；CLI 启动前读取
 andcli control
 andcli start --via auto|root|shizuku|adb|shell
 ```
-
+- App 的「免 Root 控制方式」区域带**检测环境**与**配置向导**：检测 App uid、su 路径、Shizuku 安装/rish 常见路径、无线调试开关、control 文件、daemon 状态；向导提供 Root/Shizuku/无线 ADB/shell 的分步命令并可一键复制；`andcli wizard [mode]` 输出同样向导，`andcli control` 返回 `hints/recommended`。
