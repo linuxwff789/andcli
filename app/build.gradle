@@ -10,8 +10,8 @@ android {
         applicationId 'com.andcli'
         minSdk 29
         targetSdk 34
-        versionCode 26
-        versionName '0.17.7'
+        versionCode 27
+        versionName '0.17.8'
     }
 
     compileOptions {

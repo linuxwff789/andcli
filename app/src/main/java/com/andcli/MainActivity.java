@@ -254,14 +254,8 @@ public class MainActivity extends AppCompatActivity {
             @Override public void onClick(View v) {
                 prefs.edit().putString("close_action", "hide").putString("control_mode", "auto")
                     .putInt("width", 300).putInt("x", 30).putInt("y", 260).putInt("opacity", 100).commit();
-                CommandProvider.exportControlMode(MainActivity.this);
                 loadFields();
-                new Thread(new Runnable() {
-                    @Override public void run() {
-                        daemonCall("{\"cmd\":\"overlay_reload\"}", 3000);
-                        refreshStatus();
-                    }
-                }).start();
+                syncSettingsToRuntime("auto", "hide", 300, 30, 260, 100);
                 Toast.makeText(MainActivity.this, "已恢复默认设置", Toast.LENGTH_SHORT).show();
                 detectEnvironment();
             }
@@ -411,16 +405,43 @@ public class MainActivity extends AppCompatActivity {
         else if (mid == rbModeShell.getId()) cm = "shell";
         prefs.edit().putString("close_action", a).putString("control_mode", cm).putInt("width", w)
             .putInt("x", x).putInt("y", y).putInt("opacity", op).commit();
-        CommandProvider.exportControlMode(this);
         updateSummary();
-        Toast.makeText(this, "已保存，已尝试应用到当前小窗", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "已保存，正在应用…", Toast.LENGTH_SHORT).show();
+        syncSettingsToRuntime(cm, a, w, x, y, op);
         detectEnvironment();
-        new Thread(new Runnable() {
-            @Override public void run() {
-                daemonCall("{\"cmd\":\"overlay_reload\"}", 3000);
-                refreshStatus();
+    }
+
+    /** Persist settings to the daemon/provider and write /data/local/tmp/andcli/control using a privileged channel. */
+    void syncSettingsToRuntime(final String cm, final String ca, final int w, final int x, final int y, final int op) {
+        new Thread(new Runnable() { @Override public void run() {
+            boolean wrote = false;
+            String req = "{\"cmd\":\"settings_set\",\"control_mode\":\"" + cm + "\",\"close_action\":\"" + ca
+                + "\",\"width\":" + w + ",\"x\":" + x + ",\"y\":" + y + ",\"opacity\":" + op + "}";
+            try {
+                JSONObject r = new JSONObject(daemonCall(req, 3500));
+                if (r.optBoolean("ok", false)) wrote = true;
+            } catch (Throwable ignored) {}
+            if (!wrote && ShizukuControl.serviceAlive() && ShizukuControl.appGranted()) {
+                try {
+                    ShizukuControl.runShell("mkdir -p /data/local/tmp/andcli; echo '" + cm
+                        + "' > /data/local/tmp/andcli/control; chmod 644 /data/local/tmp/andcli/control", 4000);
+                    wrote = cm.equals(readSmallFile("/data/local/tmp/andcli/control").trim());
+                } catch (Throwable ignored) {}
             }
-        }).start();
+            if (!wrote) {
+                try {
+                    CommandProvider.exportControlMode(MainActivity.this);
+                    wrote = cm.equals(readSmallFile("/data/local/tmp/andcli/control").trim());
+                } catch (Throwable ignored) {}
+            }
+            try { daemonCall("{\"cmd\":\"overlay_reload\"}", 3000); } catch (Throwable ignored) {}
+            final boolean fw = wrote;
+            runOnUiThread(new Runnable() { @Override public void run() {
+                if (!fw) Toast.makeText(MainActivity.this, "设置已保存，但 control 文件写入失败（请检查 Shizuku/daemon 状态）", Toast.LENGTH_LONG).show();
+                refreshStatus();
+                detectEnvironment(false);
+            }});
+        }}).start();
     }
 
     void updateSummary() {
