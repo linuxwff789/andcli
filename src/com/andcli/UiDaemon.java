@@ -2171,6 +2171,67 @@ public class UiDaemon {
                 String out = execShell(c);
                 return "{\"ok\":true,\"cmd\":\"sh\",\"output\":" + q(trim(out, 8000)) + ",\"ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
             }
+            if ("clipboard".equals(cmd)) {
+                String action = str(req.get("action"));
+                if (action == null) action = "get";
+                Context cc = shellContext;
+                if (cc == null) {
+                    try { cc = makeShellContext(Looper.getMainLooper()); } catch (Throwable ignored) {}
+                }
+                if (cc == null) return err("clipboard_unavailable", "no shell context");
+                try {
+                    // Use the clipboard binder directly with package com.android.shell (uid 2000 has
+                    // READ_CLIPBOARD_IN_BACKGROUND granted). ContextWrapper.getSystemService would
+                    // bind to the system ContextImpl (package "android", uid 2000) and fail checkPackage.
+                    Class<?> smc = Class.forName("android.os.ServiceManager");
+                    android.os.IBinder b = (android.os.IBinder) smc.getMethod("getService", String.class).invoke(null, "clipboard");
+                    if (b == null) return err("clipboard_unavailable", "no clipboard service");
+                    Object iclip = Class.forName("android.content.IClipboard$Stub")
+                            .getMethod("asInterface", android.os.IBinder.class).invoke(null, b);
+                    int userId = android.os.Process.myUid() / 100000;
+                    String pkg = "com.android.shell";
+                    if ("set".equals(action)) {
+                        String text = str(req.get("text"));
+                        if (text == null) text = "";
+                        android.content.ClipData clip = android.content.ClipData.newPlainText("andcli", text);
+                        iclip.getClass().getMethod("setPrimaryClip", android.content.ClipData.class, String.class, String.class, int.class, int.class)
+                                .invoke(iclip, clip, pkg, null, userId, 0);
+                        return "{\"ok\":true,\"cmd\":\"clipboard\",\"action\":\"set\",\"length\":" + text.length() + "}";
+                    }
+                    if ("clear".equals(action)) {
+                        iclip.getClass().getMethod("clearPrimaryClip", String.class, String.class, int.class, int.class)
+                                .invoke(iclip, pkg, null, userId, 0);
+                        return "{\"ok\":true,\"cmd\":\"clipboard\",\"action\":\"clear\"}";
+                    }
+                    android.content.ClipData cd = (android.content.ClipData) iclip.getClass()
+                            .getMethod("getPrimaryClip", String.class, String.class, int.class, int.class)
+                            .invoke(iclip, pkg, null, userId, 0);
+                    if (cd == null || cd.getItemCount() == 0) {
+                        return "{\"ok\":true,\"cmd\":\"clipboard\",\"text\":null,\"empty\":true,\"length\":0}";
+                    }
+                    android.content.ClipData.Item it = cd.getItemAt(0);
+                    CharSequence cs = it.getText();
+                    if (cs == null && it.getUri() != null) cs = it.getUri().toString();
+                    if (cs == null && it.getIntent() != null) {
+                        try { cs = it.getIntent().toUri(0); } catch (Throwable ignored) {}
+                    }
+                    String text = cs == null ? null : cs.toString();
+                    String mime = "";
+                    try {
+                        if (cd.getDescription() != null && cd.getDescription().getMimeTypeCount() > 0) {
+                            mime = cd.getDescription().getMimeType(0);
+                        }
+                    } catch (Throwable ignored) {}
+                    return "{\"ok\":true,\"cmd\":\"clipboard\",\"text\":"
+                            + (text == null ? "null" : q(text))
+                            + ",\"mime\":" + q(mime)
+                            + ",\"length\":" + (text == null ? 0 : text.length()) + "}";
+                } catch (Throwable e) {
+                    Throwable cause = e;
+                    while (cause.getCause() != null) cause = cause.getCause();
+                    return err("clipboard_failed", String.valueOf(cause));
+                }
+            }
             if ("stop".equals(cmd)) {
                 destroyAllVDisplays();
                 hideOverlayQuiet();

@@ -223,6 +223,14 @@ def apk_path():
 def deploy():
     run_ctl("mkdir -p %s && chmod 777 %s 2>/dev/null || true" % (TMP, TMP))
     apk = None if os.environ.get("ANDCLI_USE_DEX") == "1" else apk_path()
+    if apk and os.path.exists(DEX):
+        # Prefer the locally built classes.dex when it is newer than the installed APK.
+        try:
+            mt = run_ctl("stat -c %%Y %s 2>/dev/null" % shq(apk)).stdout.strip()
+            if mt and int(mt) < int(os.path.getmtime(DEX)):
+                apk = None
+        except Exception:
+            pass
     if apk:
         classpath = apk
     else:
@@ -381,6 +389,7 @@ def main():
   wait --change | --text S | --gone S | --idle | --stable [--timeout MS] [--quiet MS] [--samples N] [--interval MS] [--display N]
   screenshot [path] [--display N]
   sh <cmdline>
+  clipboard [get] | clipboard set <text> | clipboard clear [--json]
   vdisplay create [--width W] [--height H] [--dpi D]
   vdisplay destroy [id] | vdisplay list
   overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
@@ -683,6 +692,17 @@ All screen commands accept --display N (or env ANDCLI_DISPLAY); default 0 = main
         if not pos:
             out({"ok": False, "error": "usage: andcli sh <cmdline>"})
         out(call({"cmd": "sh", "cmdline": " ".join(pos)}, timeout=30), pretty)
+    elif cmd == "clipboard":
+        action = pos[0] if pos else "get"
+        if action in ("set", "write"):
+            r = call({"cmd": "clipboard", "action": "set", "text": " ".join(pos[1:])})
+            out(r, pretty)
+        else:
+            r = call({"cmd": "clipboard", "action": "get"})
+            if r.get("ok") and not pretty and not opts.get("json"):
+                print(r.get("text") or "")
+            else:
+                out(r, pretty)
     elif cmd == "ocr":
         d = disp(opts)
         # 1) ML Kit OCR via the companion app (ML Kit Chinese + Latin, bundled)

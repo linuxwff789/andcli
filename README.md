@@ -164,6 +164,7 @@ andcli launch <package> [--display N]
 andcli wait --change | --text S | --gone S | --idle | --stable [--timeout MS] [--quiet MS] [--samples N] [--interval MS] [--display N]
 andcli screenshot [path] [--display N]
 andcli sh <cmdline>
+andcli clipboard [get] | clipboard set <text> | clipboard clear [--json]
 andcli vdisplay create [--width W] [--height H] [--dpi D] [--idle-timeout MS]
 andcli vdisplay destroy [id|--all] | andcli vdisplay list
 andcli overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
@@ -280,6 +281,7 @@ Supports `observe find tap swipe key text launch wait screenshot ocr vdisplay ov
 
 ### Recent changes
 
+- **v0.17.11** — clipboard read/write CLI: `andcli clipboard [get]`, `clipboard set <text>`, `clipboard clear` (daemon calls the clipboard binder as `com.android.shell`, which holds `READ_CLIPBOARD_IN_BACKGROUND`; returns empty while the screen is locked, as Android forbids clipboard access then); `andcli start` prefers a locally built `classes.dex` newer than the installed APK.
 - **v0.17.10** — App 虚拟屏管理 card (list active displays, current-used summary, per-display 小窗/销毁, new/refresh, selected display reused by overlay controls; destroying overlay display hides overlay).
 - **v0.17.9** — clearer status card wording (`当前模式`, `后台服务`, `可用性`, `WLAN`), selecting a mode radio applies/switches immediately (no need to press Save first) with an instant status refresh; detection no longer blocks on slow sandbox subprocess probes.
 - **v0.17.8** — fix switching control mode in the App: saving now pushes `settings_set` to the daemon (uid 2000) and falls back to Shizuku shell to write `/data/local/tmp/andcli/control`, so selecting Root / Shizuku / ADB / Shell actually persists and CLI uses the new mode on next start.
@@ -449,6 +451,7 @@ andcli launch <package> [--display N]
 andcli wait --change | --text S | --gone S | --idle | --stable [--timeout MS] [--quiet MS] [--samples N] [--interval MS] [--display N]
 andcli screenshot [path] [--display N]
 andcli sh <cmdline>
+andcli clipboard [get] | clipboard set <text> | clipboard clear [--json]
 andcli vdisplay create [--width W] [--height H] [--dpi D] [--idle-timeout MS]
 andcli vdisplay destroy [id|--all] | andcli vdisplay list
 andcli overlay show [--display N] [--x X] [--y Y] [--width W] [--height H]
@@ -565,6 +568,7 @@ CLASSPATH=$APK app_process /system/bin com.andcli.CliMain tap @e12 --display 6 -
 
 ### 近期更新
 
+- **v0.17.11** — 新增剪贴板命令：`andcli clipboard [get]`、`clipboard set <text>`、`clipboard clear`（daemon 直接调用剪贴板 binder，使用拥有 `READ_CLIPBOARD_IN_BACKGROUND` 权限的 `com.android.shell` 包名；锁屏状态下按 Android 规则返回空）；`andcli start` 在本地 `classes.dex` 比已安装 APK 更新时优先使用它。
 - **v0.17.10** — App 新增「虚拟屏管理」卡片：列出所有虚拟屏并显示当前使用/小窗状态，支持选中、行内打开小窗/销毁、新建虚拟屏和刷新；悬浮窗控制使用选中虚拟屏；销毁带小窗的虚拟屏自动关闭小窗。
 - **v0.17.9** — 状态卡改成更直白的文案（当前模式 / 后台服务 / 可用性 / WLAN）；点选模式单选框即立即保存并切换，状态卡实时更新，无需先点保存；检测移除慢速沙箱子进程探测，更新更快。
 - **v0.17.8** — 修复 App 切换控制模式：保存时向 uid 2000 daemon 发送 `settings_set` 并写 `/data/local/tmp/andcli/control`，daemon 离线时回退 Shizuku shell 写入；选择 Root / Shizuku / ADB / Shell 后真正生效，下次 CLI 启动即按新模式运行。
